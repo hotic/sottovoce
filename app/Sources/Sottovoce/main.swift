@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Lives in the menu bar with no Dock icon (LSUIElement in Info.plist).
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let controller = Controller()
     private let server = LocalServer()
     private let updater = Updater()
@@ -195,18 +195,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showSettings() {
-        if settingsWindow == nil {
+        let created = settingsWindow == nil
+        if created {
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "Sottovoce"
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: SettingsView(controller: controller, server: server, updater: updater))
-            w.center()
+            w.delegate = self
             settingsWindow = w
+        }
+        // The views exist only while the window is open (see windowWillClose); the window itself stays, so it
+        // comes back where it was
+        if let w = settingsWindow, !(w.contentView is NSHostingView<SettingsView>) {
+            w.contentView = NSHostingView(rootView: SettingsView(controller: controller, server: server, updater: updater))
+            if created { w.center() }
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         // Keep the server address field from grabbing focus as soon as the window opens
         DispatchQueue.main.async { self.settingsWindow?.makeFirstResponder(nil) }
+    }
+
+    /// The settings window is the only one with this delegate. Closed, it would keep its views, which go on polling
+    /// and redrawing every two seconds. On macOS 27.2 each update of a pop-up Picker in a grouped Form leaves an
+    /// Observation registration behind for as long as the views live, which added up to 1.5 GB in nine days.
+    /// Releasing the window alone doesn't free the hosting view, so the content view is taken out
+    func windowWillClose(_ notification: Notification) {
+        settingsWindow?.contentView = nil
     }
 }
 
