@@ -44,27 +44,12 @@ final class WelcomeWindow: NSObject, NSWindowDelegate {
             // the window's background; show() fades the whole window in instead
             w.animationBehavior = .none
             w.delegate = self
-            // The desktop shows through behind the content, like the system's own setup windows
-            let glass = NSVisualEffectView()
-            glass.material = .underWindowBackground
-            glass.blendingMode = .behindWindow
-            glass.state = .active
-            let host = NSHostingView(rootView: WelcomeView(controller: controller, server: server, progress: finished,
-                                                           close: { [weak self] in self?.window?.performClose(nil) },
-                                                           background: { [weak self] in self?.tuckIntoMenuBar() }))
-            host.translatesAutoresizingMaskIntoConstraints = false
-            glass.addSubview(host)
-            NSLayoutConstraint.activate([
-                host.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
-                host.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
-                host.topAnchor.constraint(equalTo: glass.topAnchor),
-                host.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
-            ])
-            w.contentView = glass
             w.center()
             window = w
         }
         guard let w = window else { return }
+        // The views exist only while the window is on screen or minimized (see removeContentOnceHidden)
+        if !(w.contentView is NSVisualEffectView) { w.contentView = makeContent() }
         // Coming up from nothing (first show, or back from the menu bar): background and content fade in as one,
         // and WelcomeView's own reveal starts after this. A minimized window keeps the system's restore animation
         let fadeIn = !w.isVisible && !w.isMiniaturized
@@ -81,6 +66,36 @@ final class WelcomeWindow: NSObject, NSWindowDelegate {
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 w.animator().alphaValue = 1
             }
+        }
+    }
+
+    private func makeContent() -> NSView {
+        // The desktop shows through behind the content, like the system's own setup windows
+        let glass = NSVisualEffectView()
+        glass.material = .underWindowBackground
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        let host = NSHostingView(rootView: WelcomeView(controller: controller, server: server, progress: finished,
+                                                       close: { [weak self] in self?.window?.performClose(nil) },
+                                                       background: { [weak self] in self?.tuckIntoMenuBar() }))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        glass.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            host.topAnchor.constraint(equalTo: glass.topAnchor),
+            host.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+        ])
+        return glass
+    }
+
+    /// Left alone, a window that is closed or tucked away keeps its views, and WelcomeView goes on polling every
+    /// second (in remote mode with a request to the server each time) for as long as the app runs. The window stays,
+    /// so it comes back where it was. Done a moment later: "Get Started" closes the window from inside these
+    /// views, and by then show() may have been called again
+    private func removeContentOnceHidden() {
+        Task { @MainActor in
+            if isTucked { window?.contentView = nil }
         }
     }
 
@@ -104,6 +119,7 @@ final class WelcomeWindow: NSObject, NSWindowDelegate {
                 w.orderOut(nil)
                 w.setFrame(home, display: false)
                 w.alphaValue = 1
+                self.removeContentOnceHidden()
             }
         })
     }
@@ -111,6 +127,7 @@ final class WelcomeWindow: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         // Closed after the last step: don't show it again unless something needs setting up
         if finished.done { UserDefaults.standard.set(true, forKey: Pref.onboarded) }
+        removeContentOnceHidden()
     }
 }
 
