@@ -61,7 +61,10 @@ struct SettingsView: View {
         }
         // One size for every page: the window and tab bar stay put while pages are swapped
         .frame(width: 460, height: 470, alignment: .top)
-        .task { await refresh() }
+        .task {
+            devices = Recorder.inputDevices()
+            await refresh()
+        }
         .onReceive(poll) { _ in Task { await refresh() } }
     }
 
@@ -340,12 +343,18 @@ struct SettingsView: View {
     }
 
     private func refresh() async {
-        devices = Recorder.inputDevices()
+        // Listing the CoreAudio devices is most of what a poll costs, and only the Dictation page shows them
+        if tab == .recording {
+            let found = Recorder.inputDevices()
+            if found != devices { devices = found }
+        }
         accessibility = AXIsProcessTrusted()
         microphone = AVCaptureDevice.authorizationStatus(for: .audio)
-        addresses = NetworkAddresses.current()
+        let found = NetworkAddresses.current()
+        if found != addresses { addresses = found }
         // The sharing section shows the token only after the server accepts it, but the value has to exist first
         if shareServer && shareToken.isEmpty { shareToken = Pref.serverToken }
+        await server.refresh()
         service = Pref.server.isEmpty ? .unreachable : await Transcriber.check(server: Pref.server, token: Pref.token)
     }
 

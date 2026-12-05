@@ -55,7 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Set up before, but the models are gone (a cleared cache, a new Mac with old settings): bring the
             // window up for the first check after launch that finds them missing
             var checked = false
-            server.$state.sink { state in
+            server.statePublisher.sink { state in
                 guard !checked, state != .off else { return }
                 checked = true
                 switch state {
@@ -67,11 +67,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // A download sent to the background during setup: the window comes back, without taking focus, as soon as
         // the download is over, for the last step or to show why it failed (a failure only changes the menu's
-        // status line, which nobody would notice). Only on leaving .downloading for an outcome: the state is
-        // reassigned every two seconds, and a window the user closed must not keep coming back. Switching to a
-        // remote server sets .off while the download keeps going, which is not an outcome
+        // status line, which nobody would notice). Only on leaving .downloading for an outcome: a window the user
+        // closed must not come back for any other change. Switching to a remote server sets .off while the
+        // download keeps going, which is not an outcome
         var previous = LocalServer.State.off
-        server.$state.sink { state in
+        server.statePublisher.sink { state in
             defer { previous = state }
             guard case .downloading = previous, !UserDefaults.standard.bool(forKey: Pref.onboarded), welcome.isTucked else {
                 return
@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let serverSeparator = NSMenuItem.separator()
         menu.addItem(serverLine)
         menu.addItem(serverSeparator)
-        server.$state.sink { state in
+        server.statePublisher.sink { state in
             let message = LocalServer.message(for: state)
             serverLine.title = message ?? ""
             serverLine.isHidden = message == nil
@@ -141,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The menu-bar icon is the logo's wave; it turns into a filled badge while recording or transcribing, and
         // carries a progress bar while models download
         let plain = Self.waveIcon(filled: false), filled = Self.waveIcon(filled: true)
-        controller.$phase.combineLatest(server.$state).sink { [weak item] phase, state in
+        controller.$phase.combineLatest(server.statePublisher).sink { [weak item] phase, state in
             switch (phase, state) {
             case (.recording, _), (.transcribing, _):
                 item?.button?.image = filled

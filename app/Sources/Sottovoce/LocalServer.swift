@@ -22,12 +22,30 @@ final class LocalServer: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var state = State.off
+    /// @Published notifies on every assignment, changed or not, and sync() assigns what it finds on every poll: the
+    /// menu bar icon was redrawn and the open windows re-rendered each time. So these three are stored privately
+    /// and written through setters that only pass a change on
+    @Published private var publishedState = State.off
+    @Published private var publishedServing = false
+    @Published private var publishedShare = Share.none
+
+    private(set) var state: State {
+        get { publishedState }
+        set { if newValue != publishedState { publishedState = newValue } }
+    }
+    /// The current state, then every change
+    var statePublisher: Published<State>.Publisher { $publishedState }
     /// Whether a server answers on the port right now; dictation is blocked with a reason while it doesn't
-    @Published private(set) var serving = false
+    private(set) var serving: Bool {
+        get { publishedServing }
+        set { if newValue != publishedServing { publishedServing = newValue } }
+    }
     /// The token the sharing section may hand out. Nil states mean "don't show one": a server already on the port
     /// keeps its own token, and the app's token would be refused.
-    @Published private(set) var share = Share.none
+    private(set) var share: Share {
+        get { publishedShare }
+        set { if newValue != publishedShare { publishedShare = newValue } }
+    }
 
     static var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Sottovoce/server.log")
@@ -68,12 +86,14 @@ final class LocalServer: ObservableObject {
                                                           queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.sync() }
         }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.sync() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        // Every sync schedules the poll that follows it
         Task { await sync() }
+    }
+
+    /// For the settings window, on each of its polls while it is open: its rows follow the server within two
+    /// seconds whatever the pace of the background poll, and the sharing token is checked, which nothing else shows
+    func refresh() async {
+        await sync(checkShare: true)
     }
 
     /// At app quit: SIGTERM lets the server finish in-flight requests and exit
@@ -126,13 +146,14 @@ final class LocalServer: ObservableObject {
                       share: share, token: share ? Pref.serverToken : "")
     }
 
-    /// Brings the running server in line with the settings; runs every two seconds and on every settings change
-    private func sync() async {
+    /// Brings the running server in line with the settings; runs on every settings change and on a poll
+    private func sync(checkShare: Bool = false) async {
         guard !syncing else { return }
         syncing = true
         defer {
             syncing = false
-            noteShare()
+            noteShare(check: checkShare)
+            schedulePoll()
         }
 
         guard Pref.connectionMode == .local else {
@@ -197,6 +218,28 @@ final class LocalServer: ObservableObject {
             return
         }
         launch(want)
+    }
+
+    /// The next poll: after 2 s while something is in progress or wrong, after 10 s once a server answers. The exit
+    /// of the app's own server is reported at once in any case, so the slow pace only delays noticing a server that
+    /// hangs or an outside one that goes away. None in remote mode, where nothing runs on this Mac: a settings
+    /// change, the old server's exit and the end of a download each sync by themselves
+    private func schedulePoll() {
+        timer?.invalidate()
+        timer = nil
+        guard Pref.connectionMode == .local else { return }
+        let interval: TimeInterval
+        switch state {
+        case .running, .external: interval = 10
+        default: interval = 2
+        }
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in await self?.sync() }
+        }
+        // Lets the system fire it together with other timers
+        timer.tolerance = interval / 10
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     private func missing(_ config: Config) -> [String] {
@@ -313,7 +356,9 @@ final class LocalServer: ObservableObject {
     /// Checked from this Mac's own LAN addresses: a request to 127.0.0.1 never needs the token, so it cannot
     /// tell a wrong one from the right one. A server already listening is left alone; when it is this app's
     /// LaunchAgent, that plist's token is checked and shown instead of one the agent would refuse.
-    private func noteShare() {
+    /// Only the settings window shows the result and a check is a request per address, so nothing is checked
+    /// unless that window asked (`check`); turning sharing off clears the result either way.
+    private func noteShare(check: Bool) {
         guard Pref.connectionMode == .local, UserDefaults.standard.bool(forKey: Pref.shareServer) else {
             shareGeneration += 1
             shareInFlight = false
@@ -321,6 +366,7 @@ final class LocalServer: ObservableObject {
             lastShareCheck = .distantPast
             return
         }
+        guard check else { return }
         let token = Pref.serverToken
         if shareInFlight { return }
         // While the server is still coming up there is nothing to recheck slowly: the next poll should try again.
@@ -405,9 +451,11 @@ final class LocalServer: ObservableObject {
         }
     }
 
-    /// Bypasses the system proxy: the check has to hit this Mac, not whatever a proxy would do with a LAN address
+    /// Bypasses the system proxy: the check has to hit this Mac, not whatever a proxy would do with a LAN address.
+    /// Keeps no cache: these are polls, and URLSession.shared wrote every /health answer to its cache on disk
     private static let direct: URLSession = {
         let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
         config.connectionProxyDictionary = [
             "HTTPEnable": 0,
             "HTTPSEnable": 0,
@@ -456,7 +504,8 @@ final class LocalServer: ObservableObject {
     private func probe(port: Int) async -> Probe {
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return .free }
         do {
-            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 1))
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1)
+            let (data, response) = try await Self.direct.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   json["ok"] as? Bool == true, json["model"] is String else { return .other }

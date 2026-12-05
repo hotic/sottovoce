@@ -53,13 +53,20 @@ enum Transcriber {
         guard let url = URL(string: server.trimmingSuffix("/") + "/v1/models") else { return .unreachable }
         var req = URLRequest(url: url, timeoutInterval: 3)
         authorize(&req, token)
-        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return .unreachable }
+        guard let (_, resp) = try? await uncached.data(for: req) else { return .unreachable }
         switch (resp as? HTTPURLResponse)?.statusCode {
         case 200: return .ok
         case 401: return .unauthorized
         default: return .unreachable
         }
     }
+
+    /// check() is polled while a window is open, and URLSession.shared would write every answer to its cache on disk
+    private static let uncached: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
 
     private static func authorize(_ req: inout URLRequest, _ token: String) {
         if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
