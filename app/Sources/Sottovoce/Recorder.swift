@@ -10,230 +10,195 @@ struct AudioInputDevice: Identifiable, Hashable {
 /// Microphone recording. Audio is converted to 16 kHz mono on the fly, which is exactly the format the server
 /// decodes to, and keeps uploads small.
 ///
-/// Measured startup latency (USB audio interface): creating the input node of a new engine takes 0.1–1.2 s, and
-/// starting the device until the first frame takes 0.25–0.6 s; speech during that time after the press is lost. So:
-/// - The engine is built once and reused, rebuilt only when the device changes; a press only starts the device
-/// - After recording, the device stays warm for warmSeconds before stopping, so consecutive dictation starts instantly
-/// - With "Keep microphone on" the engine runs all the time and keeps the prerollSeconds before the press, for zero
-///   latency; the cost is a permanently lit orange mic dot in the menu bar and Bluetooth headsets stuck in call quality
-final class Recorder {
-    /// Live level (0...1), called back on the main thread only while recording, for the HUD waveform
-    var onLevel: ((Float) -> Void)?
+/// An input-only capture session avoids AVAudioEngine's hardware-format negotiation on inputNode.
+/// Keep the microphone warm between takes (or continuously in always-on mode) and retain a short preroll.
+final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    /// Live level (0...1), audio duration and take ID, delivered on the main thread
+    var onLevel: ((Float, TimeInterval, Int) -> Void)?
 
     private let queue = DispatchQueue(label: "sottovoce.recorder")
-    private static let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-    /// The orange mic dot stays lit while warm; 2 minutes covers the "say something, glance, say more" gap
+    private let captureQueue = DispatchQueue(label: "sottovoce.audio-capture")
+    private static let sampleRate = 16_000.0
     private let warmSeconds: TimeInterval = 120
     private let prerollSeconds: Double = 0.3
 
     // Accessed only on queue
-    private var engine: AVAudioEngine?
-    private var engineUID: String?
-    private var running = false
+    private var session: AVCaptureSession?
     private var alwaysOn = false
     private var idleStop: DispatchWorkItem?
-    private var configObserver: NSObjectProtocol?
 
-    // Written by the audio thread and read elsewhere; guarded by lock
+    // Guarded by lock. Never call into the capture session while holding it.
     private let lock = NSLock()
-    private var recording = false
+    private var requestedTake: Int?
+    private var recordingTake: Int?
+    private var activeOutput: AVCaptureAudioDataOutput?
     private var samples: [Float] = []
     private var preroll: [Float] = []
 
-    /// Build the engine ahead of time (without starting the device) to skip creating the input node on the first
-    /// press. Requires microphone permission
+    /// Prepare without opening the microphone unless always-on is enabled
     func prepare(deviceUID: String, alwaysOn: Bool) {
         queue.async { [self] in
             self.alwaysOn = alwaysOn
-            _ = ensureEngine(uid: deviceUID)
+            guard let session = try? captureSession(uid: deviceUID) else { return }
             if alwaysOn {
-                _ = startEngine()
-            } else if running, !isRecording {
+                if !session.isRunning { session.startRunning() }
+            } else if lock.withLock({ requestedTake == nil }) {
                 scheduleIdleStop()
             }
         }
     }
 
-    /// Start recording. An empty deviceUID follows the system default input. Completion or failure is called back
-    /// on the main thread.
-    func start(deviceUID: String, completion: @escaping (Error?) -> Void) {
+    /// An empty deviceUID follows the system default input
+    func start(deviceUID: String, take: Int, completion: @escaping (Error?) -> Void) {
+        lock.withLock { requestedTake = take }
         queue.async { [self] in
-            idleStop?.cancel()
-            var err = ensureEngine(uid: deviceUID)
-            if err == nil {
-                lock.lock()
-                // If the engine is already running (always on or warm), include a short stretch of audio from before the press
-                samples = running ? preroll : []
-                recording = true
-                lock.unlock()
-                err = startEngine()
+            guard lock.withLock({ requestedTake == take }) else { return }
+            let error: Error?
+            do {
+                let session = try captureSession(uid: deviceUID)
+                let warm = session.isRunning
+                let stillRequested = lock.withLock {
+                    guard requestedTake == take else { return false }
+                    samples = warm ? preroll : []
+                    recordingTake = take
+                    return true
+                }
+                guard stillRequested else { return }
+                idleStop?.cancel()
+                if !warm { session.startRunning() }
+                error = session.isRunning ? nil : RecorderError(String(localized: "Microphone failed to start"))
+            } catch let setupError {
+                error = setupError
             }
-            if err != nil {
-                lock.lock(); recording = false; lock.unlock()
-            }
-            DispatchQueue.main.async { completion(err) }
+            DispatchQueue.main.async { completion(error) }
         }
     }
 
-    /// Stop recording and return the WAV data and its duration in seconds.
+    /// Finish from buffered audio, without waiting for a hardware call on the session queue
     func stop(completion: @escaping (Data, Double) -> Void) {
-        queue.async { [self] in
-            let pcm = takeSamples()
-            scheduleIdleStop()
+        let pcm = takeSamples()
+        queue.async { [self] in scheduleIdleStop() }
+        DispatchQueue.global(qos: .userInitiated).async {
             let wav = Self.wav(pcm[...])
-            let seconds = Double(pcm.count) / Self.target.sampleRate
+            let seconds = Double(pcm.count) / Self.sampleRate
             DispatchQueue.main.async { completion(wav, seconds) }
         }
     }
 
-    /// Discard the current recording
-    func cancel() {
+    func cancel(resetSession: Bool) {
+        _ = takeSamples()
         queue.async { [self] in
-            _ = takeSamples()
-            scheduleIdleStop()
+            if resetSession {
+                // A session that started but didn't produce audio should be rebuilt on the next attempt.
+                tearDownSession()
+            } else {
+                scheduleIdleStop()
+            }
         }
     }
 
-    /// Snapshot during recording: WAV of the last maxSeconds and the total recorded duration, for live preview.
-    /// Callable from any thread
+    /// Snapshot the last maxSeconds and total duration for live preview
     func snapshot(maxSeconds: Double) -> (wav: Data, total: Double)? {
-        lock.lock()
-        guard recording else { lock.unlock(); return nil }
-        let maxCount = Int(maxSeconds * Self.target.sampleRate)
-        let tail = samples.suffix(maxCount)
-        let total = Double(samples.count) / Self.target.sampleRate
-        lock.unlock()
+        let snap: (ArraySlice<Float>, Double)? = lock.withLock {
+            guard recordingTake != nil else { return nil }
+            return (samples.suffix(Int(maxSeconds * Self.sampleRate)), Double(samples.count) / Self.sampleRate)
+        }
+        guard let (tail, total) = snap else { return nil }
         return (Self.wav(tail), total)
     }
 
-    private var isRecording: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return recording
-    }
-
     private func takeSamples() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        recording = false
-        let pcm = samples
-        samples = []
-        preroll = []
-        return pcm
+        lock.withLock {
+            requestedTake = nil
+            recordingTake = nil
+            let pcm = samples
+            samples = []
+            preroll = []
+            return pcm
+        }
     }
 
-    /// Keep the device warm for a while after recording before stopping it; never stop in always-on mode
     private func scheduleIdleStop() {
         idleStop?.cancel()
-        guard running, !alwaysOn else { return }
+        guard session?.isRunning == true, !alwaysOn else { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self, !self.isRecording, !self.alwaysOn else { return }
-            self.stopEngine()
+            guard let self, !self.alwaysOn, self.lock.withLock({ self.requestedTake == nil }) else { return }
+            self.session?.stopRunning()
+            self.lock.withLock { self.preroll = [] }
         }
         idleStop = item
         queue.asyncAfter(deadline: .now() + warmSeconds, execute: item)
     }
 
-    /// Build a new engine when needed: first use, a different microphone, or a system audio configuration change
-    /// (device plugged or unplugged, default input switched)
-    private func ensureEngine(uid: String) -> Error? {
-        if engine != nil, engineUID == uid { return nil }
-        teardownEngine()
+    /// Resolve the device again for each take, including after a default-device change or reconnection
+    private func captureSession(uid: String) throws -> AVCaptureSession {
+        let selected = uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)
+        let device = selected?.isConnected == true ? selected : AVCaptureDevice.default(for: .audio)
+        if let device, let session, let input = session.inputs.first as? AVCaptureDeviceInput,
+           input.device.isConnected, input.device.uniqueID == device.uniqueID { return session }
 
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        if !uid.isEmpty, let dev = Self.inputDevices().first(where: { $0.uid == uid }), let unit = input.audioUnit {
-            var id = dev.id
-            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                 &id, UInt32(MemoryLayout<AudioDeviceID>.size))
-        }
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0,
-              let converter = AVAudioConverter(from: format, to: Self.target) else {
-            return RecorderError(String(localized: "No microphone available"))
-        }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.consume(buffer, converter: converter)
-        }
-        engine.prepare()
+        tearDownSession()
+        guard let device else { throw RecorderError(String(localized: "No microphone available")) }
 
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            // Device changed: drop the old engine and rebuild for the new device on next use; rebuild right away when
-            // always on or recording
-            guard let self else { return }
-            self.queue.async {
-                let restart = self.alwaysOn || self.isRecording
-                let uid = self.engineUID ?? ""
-                self.teardownEngine()
-                if restart, self.ensureEngine(uid: uid) == nil { _ = self.startEngine() }
+        let session = AVCaptureSession()
+        let input = try AVCaptureDeviceInput(device: device)
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Self.sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+        ]
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            throw RecorderError(String(localized: "Microphone failed to start"))
+        }
+        output.setSampleBufferDelegate(self, queue: captureQueue)
+        session.addInput(input)
+        session.addOutput(output)
+        self.session = session
+        lock.withLock { activeOutput = output }
+        return session
+    }
+
+    private func tearDownSession() {
+        idleStop?.cancel()
+        lock.withLock {
+            activeOutput = nil
+            preroll = []
+        }
+        if session?.isRunning == true { session?.stopRunning() }
+        session = nil
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard sampleBuffer.numSamples > 0,
+              let format = sampleBuffer.formatDescription?.audioStreamBasicDescription,
+              format.mFormatID == kAudioFormatLinearPCM, format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              format.mBitsPerChannel == 32, format.mChannelsPerFrame == 1,
+              format.mSampleRate == Self.sampleRate else { return }
+        _ = try? sampleBuffer.withAudioBufferList { buffers, _ in
+            guard let buffer = buffers.first, let data = buffer.mData,
+                  Int(buffer.mDataByteSize) >= sampleBuffer.numSamples * MemoryLayout<Float>.stride else { return }
+            append(UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: sampleBuffer.numSamples),
+                   from: output)
+        }
+    }
+
+    private func append(_ chunk: UnsafeBufferPointer<Float>, from output: AVCaptureOutput) {
+        let take: Int? = lock.withLock {
+            guard activeOutput === output else { return nil }
+            if let recordingTake {
+                samples.append(contentsOf: chunk)
+                return recordingTake
             }
-        }
-        self.engine = engine
-        engineUID = uid
-        return nil
-    }
-
-    private func startEngine() -> Error? {
-        guard let engine else { return RecorderError(String(localized: "No microphone available")) }
-        if running { return nil }
-        do {
-            try engine.start()
-            running = true
-            return nil
-        } catch {
-            return RecorderError(String(localized: "Microphone failed to start: \(error.localizedDescription)"))
-        }
-    }
-
-    private func stopEngine() {
-        guard running else { return }
-        engine?.stop()
-        running = false
-        lock.lock(); preroll = []; lock.unlock()
-    }
-
-    private func teardownEngine() {
-        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
-        configObserver = nil
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
-        engineUID = nil
-        running = false
-    }
-
-    /// Audio thread: resample and append to the recording buffer (or the preroll ring buffer when not recording),
-    /// and compute the level
-    private func consume(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
-        let ratio = Self.target.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: Self.target, frameCapacity: capacity) else { return }
-        var fed = false
-        var err: NSError?
-        converter.convert(to: out, error: &err) { _, status in
-            if fed {
-                status.pointee = .noDataNow
-                return nil
-            }
-            fed = true
-            status.pointee = .haveData
-            return buffer
-        }
-        guard err == nil, let ch = out.floatChannelData?[0], out.frameLength > 0 else { return }
-        let chunk = UnsafeBufferPointer(start: ch, count: Int(out.frameLength))
-
-        lock.lock()
-        let isRecording = recording
-        if isRecording {
-            samples.append(contentsOf: chunk)
-        } else {
             preroll.append(contentsOf: chunk)
-            let keep = Int(prerollSeconds * Self.target.sampleRate)
+            let keep = Int(prerollSeconds * Self.sampleRate)
             if preroll.count > keep { preroll.removeFirst(preroll.count - keep) }
+            return nil
         }
-        lock.unlock()
-        guard isRecording else { return }
+        guard let take else { return }
 
         // RMS to dB, mapped to 0...1; below -50 dB counts as silence
         var sum: Float = 0
@@ -241,12 +206,13 @@ final class Recorder {
         let rms = sqrt(sum / Float(chunk.count))
         let db = 20 * log10(max(rms, 1e-6))
         let level = min(max((db + 50) / 50, 0), 1)
-        DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
+        let duration = Double(chunk.count) / Self.sampleRate
+        DispatchQueue.main.async { [weak self] in self?.onLevel?(level, duration, take) }
     }
 
     /// Encode Float32 samples as 16-bit PCM WAV
     static func wav(_ pcm: ArraySlice<Float>) -> Data {
-        let rate = UInt32(target.sampleRate)
+        let rate = UInt32(sampleRate)
         let dataSize = UInt32(pcm.count * 2)
         var d = Data(capacity: 44 + Int(dataSize))
         func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }

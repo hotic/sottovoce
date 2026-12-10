@@ -35,6 +35,8 @@ final class Controller: ObservableObject {
     static let barCount = 16  // 16 bars, 3pt wide with 3pt gaps, exactly fill the HUD content area
     /// Holding for less than this counts as an accidental press (or a tap)
     private let tapThreshold: TimeInterval = 0.3
+    /// Measured cold starts are under two seconds, but a driver can stall or never deliver audio.
+    private let microphoneStartTimeout: Duration = .seconds(4)
     private let escKeyCode: UInt16 = 53
     /// Preview only sends the most recent audio of this length, so requests don't grow during long dictation
     private let previewWindow: Double = 20
@@ -49,23 +51,27 @@ final class Controller: ObservableObject {
     /// Incremented on every start or cancel, to discard stale recordings and results
     private var generation = 0
     private var dismissTimer: Timer?
+    private var microphoneStartTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
     private var pendingText = ""
-    /// Number of loud-enough audio frames in this recording. The fast model hallucinates things like "Yeah."
-    /// from background noise and key clicks, so preview starts only after about 0.2 s of speech; a key click
-    /// is a spike of one or two frames and won't trigger it
-    private var speechFrames = 0
+    /// Preview waits for about 0.2 s of speech so the fast model doesn't transcribe short key clicks as speech.
+    /// Use audio duration rather than the number of buffers, which varies by input device.
+    private var speechDuration: TimeInterval = 0
     private let speechLevel: Float = 0.4   // about -30 dB
-    private let speechFramesNeeded = 10    // each frame is about 21 ms (1024 samples at 48 kHz)
+    private let speechNeeded: TimeInterval = 0.2
 
     init() {
-        recorder.onLevel = { [weak self] level in
-            guard let self, case .recording = self.phase else { return }
-            if !self.micReady { self.micReady = true }
+        recorder.onLevel = { [weak self] level, duration, take in
+            guard let self, take == self.generation, case .recording = self.phase else { return }
+            if !self.micReady {
+                self.micReady = true
+                self.microphoneStartTask?.cancel()
+                self.startPreview(gen: take)
+            }
             self.levels.removeFirst()
             self.levels.append(level)
-            if level >= self.speechLevel { self.speechFrames += 1 }
+            if level >= self.speechLevel { self.speechDuration += duration }
         }
         hotkeys.onEvent = { [weak self] in self?.handle($0) }
     }
@@ -139,18 +145,18 @@ final class Controller: ObservableObject {
         dismissTimer?.invalidate()
         pendingTask?.cancel()
         levels = Array(repeating: 0, count: Self.barCount)
-        speechFrames = 0
+        speechDuration = 0
         micReady = false
         // Show the HUD before starting the microphone, so a press gets immediate feedback
         phase = .recording(handsFree: false)
-        recorder.start(deviceUID: UserDefaults.standard.string(forKey: Pref.microphoneUID) ?? "") { [weak self] err in
-            guard let self, gen == self.generation else { return }
-            if let err {
-                self.generation += 1
-                self.fail(err.localizedDescription)
-            } else {
-                self.startPreview(gen: gen)
-            }
+        microphoneStartTask = Task { [weak self, microphoneStartTimeout] in
+            do { try await Task.sleep(for: microphoneStartTimeout) } catch { return }
+            guard let self, gen == self.generation, case .recording = self.phase, !self.micReady else { return }
+            self.cancel(withError: String(localized: "Microphone sent no audio"))
+        }
+        recorder.start(deviceUID: UserDefaults.standard.string(forKey: Pref.microphoneUID) ?? "", take: gen) { [weak self] err in
+            guard let self, gen == self.generation, case .recording = self.phase, let err else { return }
+            self.cancel(withError: err.localizedDescription)
         }
     }
 
@@ -165,7 +171,7 @@ final class Controller: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: self?.previewInterval ?? 300_000_000)
                 guard let self, gen == self.generation, case .recording = self.phase else { return }
-                guard self.speechFrames >= self.speechFramesNeeded,
+                guard self.speechDuration >= self.speechNeeded,
                       let snap = self.recorder.snapshot(maxSeconds: self.previewWindow),
                       snap.total >= 0.5, snap.total - sent >= 0.25 else { continue }
                 // Past the preview window only the tail is available, and writing it would drop earlier text;
@@ -193,6 +199,7 @@ final class Controller: ObservableObject {
 
     private func finishRecording() {
         let gen = generation
+        microphoneStartTask?.cancel()
         previewTask?.cancel()
         // Show the progress bar between stopping and the result; recalibrate from the actual length in the stop callback
         phase = .transcribing(started: Date(), expected: 0.5)
@@ -200,7 +207,11 @@ final class Controller: ObservableObject {
             guard let self, gen == self.generation else { return }
             guard seconds >= 0.3 else {
                 self.composer.discard()
-                self.phase = .idle
+                if seconds == 0 {
+                    self.fail(String(localized: "Microphone sent no audio"))
+                } else {
+                    self.phase = .idle
+                }
                 return
             }
             // Measured locally: about 0.03 s + 0.07 s per second of audio; remote adds a network round trip
@@ -285,14 +296,19 @@ final class Controller: ObservableObject {
         }
     }
 
-    private func cancel() {
+    private func cancel(withError error: String? = nil) {
         generation += 1
+        microphoneStartTask?.cancel()
         previewTask?.cancel()
         pendingTask?.cancel()
         pendingText = ""
-        recorder.cancel()
+        recorder.cancel(resetSession: error != nil)
         composer.discard()
-        phase = .idle
+        if let error {
+            fail(error)
+        } else {
+            phase = .idle
+        }
     }
 
     private func fail(_ message: String) {

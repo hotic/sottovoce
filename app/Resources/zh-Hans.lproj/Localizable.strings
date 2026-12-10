@@ -18,7 +18,8 @@
 /* Errors */
 "Microphone access not granted" = "麦克风未授权";
 "No microphone available" = "没有可用的麦克风";
-"Microphone failed to start: %@" = "麦克风启动失败：%@";
+"Microphone failed to start" = "麦克风启动失败";
+"Microphone sent no audio" = "未收到麦克风音频";
 "Invalid server address" = "服务地址无效";
 "Can't reach the transcription service" = "连不上识别服务";
 "Invalid token" = "令牌错误";
