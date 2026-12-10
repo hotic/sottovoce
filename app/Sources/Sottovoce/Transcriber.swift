@@ -32,7 +32,7 @@ enum Transcriber {
 
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await URLSession.shared.upload(for: req, from: body)
+            (data, resp) = try await uncached.upload(for: req, from: body)
         } catch {
             throw ServiceError(message: String(localized: "Can't reach the transcription service"))
         }
@@ -61,10 +61,12 @@ enum Transcriber {
         }
     }
 
-    /// check() is polled while a window is open, and URLSession.shared would write every answer to its cache on disk
+    /// Dedicated uncached session: keeps HTTP keep-alive connections warm without touching disk caches
     private static let uncached: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
 

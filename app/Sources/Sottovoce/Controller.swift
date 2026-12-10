@@ -75,6 +75,11 @@ final class Controller: ObservableObject {
     private var transcribeTask: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
     private var pendingText = ""
+    /// Background VAD segment queue (FIFO, active when live preview is off so earlier sentences transcribe while speaking)
+    private var bgPendingWavs: [Data] = []
+    private var bgTranscripts: [String] = []
+    private var bgFailed = false
+    private var bgWorkerTask: Task<Void, Never>?
     private var waveformDuration: TimeInterval = 0
     private var waveformEnergy: Double = 0
     /// Preview waits for about 0.2 s of speech so the fast model doesn't transcribe short key clicks as speech.
@@ -93,6 +98,15 @@ final class Controller: ObservableObject {
             }
             self.updateWaveform(meanSquare: meanSquare, duration: duration)
             if meanSquare >= self.speechMeanSquare { self.speechDuration += duration }
+        }
+        recorder.onSpeechSegment = { [weak self] wav, take in
+            guard let self, take == self.generation, !self.bgFailed else { return }
+            // Accept segments emitted just before release whose WAV encoding lands after phase switches to .transcribing
+            if case .recording = self.phase {
+                self.enqueueBackgroundSegment(wav, gen: take)
+            } else if case .transcribing = self.phase {
+                self.enqueueBackgroundSegment(wav, gen: take)
+            }
         }
         hotkeys.onEvent = { [weak self] in self?.handle($0) }
     }
@@ -185,6 +199,7 @@ final class Controller: ObservableObject {
         dismissTimer?.invalidate()
         transcribeTask?.cancel()
         pendingTask?.cancel()
+        resetBackgroundSegments()
         levels = Array(repeating: 0, count: Self.barCount)
         waveformDuration = 0
         waveformEnergy = 0
@@ -197,7 +212,9 @@ final class Controller: ObservableObject {
             guard let self, gen == self.generation, case .recording = self.phase, !self.micReady else { return }
             self.cancel(withError: String(localized: "Microphone sent no audio"))
         }
-        recorder.start(deviceUID: UserDefaults.standard.string(forKey: Pref.microphoneUID) ?? "", take: gen) { [weak self] err in
+        let enableVAD = !UserDefaults.standard.bool(forKey: Pref.livePreview)
+        recorder.start(deviceUID: UserDefaults.standard.string(forKey: Pref.microphoneUID) ?? "",
+                       take: gen, enableVAD: enableVAD) { [weak self] err in
             guard let self, gen == self.generation, case .recording = self.phase, let err else { return }
             self.cancel(withError: err.localizedDescription)
         }
@@ -240,6 +257,60 @@ final class Controller: ObservableObject {
         return words.count <= 1 && text.unicodeScalars.allSatisfy { $0.isASCII }
     }
 
+    private func enqueueBackgroundSegment(_ wav: Data, gen: Int) {
+        bgPendingWavs.append(wav)
+        guard bgWorkerTask == nil else { return }
+        let server = Pref.server, token = Pref.token
+        bgWorkerTask = Task { [weak self] in
+            await self?.drainBackgroundSegments(gen: gen, server: server, token: token)
+        }
+    }
+
+    private func drainBackgroundSegments(gen: Int, server: String, token: String) async {
+        defer {
+            if gen == generation { bgWorkerTask = nil }
+        }
+        while !bgPendingWavs.isEmpty {
+            guard !Task.isCancelled, gen == generation, !bgFailed else { return }
+            let wav = bgPendingWavs.removeFirst()
+            do {
+                let text = try await Transcriber.transcribe(wav: wav, server: server, token: token)
+                guard !Task.isCancelled, gen == generation else { return }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { bgTranscripts.append(trimmed) }
+            } catch {
+                guard gen == generation else { return }
+                bgFailed = true
+                bgPendingWavs.removeAll()
+                return
+            }
+        }
+    }
+
+    private func resetBackgroundSegments() {
+        bgWorkerTask?.cancel()
+        bgWorkerTask = nil
+        bgPendingWavs.removeAll()
+        bgTranscripts.removeAll()
+        bgFailed = false
+    }
+
+    /// Join incrementally transcribed segments cleanly: insert a space only between ASCII boundaries
+    /// (e.g. English sentences) so Chinese prose stays seamless.
+    static func joinSegments(_ parts: [String]) -> String {
+        var acc = ""
+        for raw in parts {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty else { continue }
+            if !acc.isEmpty, let last = acc.unicodeScalars.last, let first = s.unicodeScalars.first,
+               last.isASCII && first.isASCII {
+                acc.append(" ")
+            }
+            acc.append(s)
+        }
+        return acc
+    }
+
     private func finishRecording() {
         let gen = generation
         microphoneStartTask?.cancel()
@@ -248,19 +319,25 @@ final class Controller: ObservableObject {
         let ceiling = Pref.smartSummaryActive ? 0.58 : 0.92
         // Show the progress bar between stopping and the result; recalibrate from the actual length in the stop callback
         phase = .transcribing(ProgressState(started: Date(), expected: 0.5, from: 0, ceiling: ceiling))
-        recorder.stop { [weak self] wav, seconds in
+        recorder.stop { [weak self] result in
             guard let self, gen == self.generation else { return }
-            guard seconds >= 0.3 else {
+            guard result.totalSeconds >= 0.3 else {
+                self.resetBackgroundSegments()
                 self.composer.discard()
-                if seconds == 0 {
+                if result.totalSeconds == 0 {
                     self.fail(String(localized: "Microphone sent no audio"))
                 } else {
                     self.phase = .idle
                 }
                 return
             }
-            // Measured locally: about 0.03 s + 0.07 s per second of audio; remote adds a network round trip
-            let expected = 0.15 + 0.07 * seconds + (Pref.connectionMode == .remote ? 0.15 : 0)
+            let useChunked = result.hadBackgroundSegments && !self.bgFailed
+            if useChunked, let tailWav = result.tailWav {
+                self.enqueueBackgroundSegment(tailWav, gen: gen)
+            }
+            // Calibrate progress from only the remaining tail audio when earlier segments ran in the background
+            let pendingSeconds = useChunked ? max(result.tailSeconds, 0.5) : result.totalSeconds
+            let expected = 0.12 + 0.055 * pendingSeconds + (Pref.connectionMode == .remote ? 0.12 : 0)
             let now = Date()
             let currentFrom: Double
             if case .transcribing(let prev) = self.phase {
@@ -270,13 +347,32 @@ final class Controller: ObservableObject {
             }
             self.phase = .transcribing(ProgressState(started: now, expected: expected, from: currentFrom, ceiling: ceiling))
             self.transcribeTask?.cancel()
-            self.transcribeTask = Task { await self.transcribe(wav, gen: gen) }
+            self.transcribeTask = Task { await self.transcribe(result, useChunked: useChunked, gen: gen) }
         }
     }
 
-    private func transcribe(_ wav: Data, gen: Int) async {
+    private func transcribe(_ result: Recorder.StopResult, useChunked: Bool, gen: Int) async {
         do {
-            let raw = try await Transcriber.transcribe(wav: wav, server: Pref.server, token: Pref.token)
+            let raw: String
+            if useChunked {
+                // Wait for any in-flight background segments (plus the tail just queued) to finish in order
+                while let worker = bgWorkerTask {
+                    await worker.value
+                }
+                guard gen == generation else { return }
+                if !bgFailed {
+                    let merged = Self.joinSegments(bgTranscripts)
+                    resetBackgroundSegments()
+                    raw = merged
+                } else {
+                    // Any background chunk failed: fall back transparently to full-audio transcription
+                    resetBackgroundSegments()
+                    raw = try await Transcriber.transcribe(wav: result.fullWav, server: Pref.server, token: Pref.token)
+                }
+            } else {
+                resetBackgroundSegments()
+                raw = try await Transcriber.transcribe(wav: result.fullWav, server: Pref.server, token: Pref.token)
+            }
             guard gen == generation else { return }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
@@ -385,6 +481,7 @@ final class Controller: ObservableObject {
         previewTask?.cancel()
         transcribeTask?.cancel()
         pendingTask?.cancel()
+        resetBackgroundSegments()
         pendingText = ""
         recorder.cancel(resetSession: error != nil)
         composer.discard()
