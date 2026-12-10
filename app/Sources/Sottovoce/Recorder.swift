@@ -13,8 +13,8 @@ struct AudioInputDevice: Identifiable, Hashable {
 /// An input-only capture session avoids AVAudioEngine's hardware-format negotiation on inputNode.
 /// Keep the microphone warm between takes (or continuously in always-on mode) and retain a short preroll.
 final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    /// Live level (0...1), audio duration and take ID, delivered on the main thread
-    var onLevel: ((Float, TimeInterval, Int) -> Void)?
+    /// Mean square, audio duration and take ID for each buffer, delivered on the main thread
+    var onAudioLevel: ((Double, TimeInterval, Int) -> Void)?
 
     private let queue = DispatchQueue(label: "sottovoce.recorder")
     private let captureQueue = DispatchQueue(label: "sottovoce.audio-capture")
@@ -200,14 +200,12 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         }
         guard let take else { return }
 
-        // RMS to dB, mapped to 0...1; below -50 dB counts as silence
-        var sum: Float = 0
-        for v in chunk { sum += v * v }
-        let rms = sqrt(sum / Float(chunk.count))
-        let db = 20 * log10(max(rms, 1e-6))
-        let level = min(max((db + 50) / 50, 0), 1)
+        guard !chunk.isEmpty else { return }
+        var sum: Double = 0
+        for v in chunk { let d = Double(v); sum += d * d }
+        let meanSquare = sum / Double(chunk.count)
         let duration = Double(chunk.count) / Self.sampleRate
-        DispatchQueue.main.async { [weak self] in self?.onLevel?(level, duration, take) }
+        DispatchQueue.main.async { [weak self] in self?.onAudioLevel?(meanSquare, duration, take) }
     }
 
     /// Encode Float32 samples as 16-bit PCM WAV

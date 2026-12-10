@@ -5,20 +5,35 @@ import AppKit
 /// the text field), transcription and insertion.
 @MainActor
 final class Controller: ObservableObject {
+    /// Continuous progress state shared across transcription and optional smart summary so the HUD bar
+    /// hands off seamlessly from its exact current fraction without jumping back to zero.
+    struct ProgressState: Equatable {
+        let started: Date
+        let expected: TimeInterval
+        /// Starting fraction (0 at transcription start; exact handoff fraction when smart summary begins)
+        let from: Double
+        /// Asymptotic ceiling for this segment (0.58 when smart summary will follow, 0.92 otherwise)
+        let ceiling: Double
+
+        func fraction(at date: Date) -> Double {
+            let dt = max(0, date.timeIntervalSince(started))
+            let rate = ceiling < 0.7 ? 2.7 : 2.4
+            return from + (ceiling - from) * (1 - exp(-rate * dt / max(expected, 0.1)))
+        }
+    }
+
     enum Phase: Equatable {
         case idle
         /// handsFree is true for hands-free recording started by a tap; pressing the trigger again ends it
         case recording(handsFree: Bool)
-        /// Final transcription in progress; expected is the duration estimated from the audio length,
-        /// which drives the HUD progress bar
-        case transcribing(started: Date, expected: TimeInterval)
-        /// Smart summary post-processing in progress after transcription finished
-        case polishing(started: Date, expected: TimeInterval)
+        /// Final transcription in progress
+        case transcribing(ProgressState)
+        /// Smart summary post-processing in progress, continuing the same progress bar from ASR handoff
+        case polishing(ProgressState)
         /// Transcribed, but focus is not in a text field; wait for the user to click into one before inserting
         case pending
-        /// Inserted; the HUD progress bar fills up from where it was and then hides. started / expected carry
-        /// over from transcribing, finished is when the result arrived
-        case done(started: Date, expected: TimeInterval, finished: Date)
+        /// Inserted; the HUD progress bar fills smoothly from `from` to 1.0 and then hides
+        case done(from: Double, finished: Date)
         /// Informational message (e.g. copied to clipboard), disappears after two seconds
         case notice(String)
         case failed(String)
@@ -35,6 +50,8 @@ final class Controller: ObservableObject {
     var notReady: @MainActor () -> String? = { nil }
 
     static let barCount = 16  // 16 bars, 3pt wide with 3pt gaps, exactly fill the HUD content area
+    /// Keep the cadence of the old audio tap even when the capture session delivers smaller buffers.
+    private static let waveformInterval: TimeInterval = 0.096
     /// Holding for less than this counts as an accidental press (or a tap)
     private let tapThreshold: TimeInterval = 0.3
     /// Measured cold starts are under two seconds, but a driver can stall or never deliver audio.
@@ -58,25 +75,44 @@ final class Controller: ObservableObject {
     private var transcribeTask: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
     private var pendingText = ""
+    private var waveformDuration: TimeInterval = 0
+    private var waveformEnergy: Double = 0
     /// Preview waits for about 0.2 s of speech so the fast model doesn't transcribe short key clicks as speech.
     /// Use audio duration rather than the number of buffers, which varies by input device.
     private var speechDuration: TimeInterval = 0
-    private let speechLevel: Float = 0.4   // about -30 dB
+    private let speechMeanSquare = 0.001   // -30 dBFS
     private let speechNeeded: TimeInterval = 0.2
 
     init() {
-        recorder.onLevel = { [weak self] level, duration, take in
+        recorder.onAudioLevel = { [weak self] meanSquare, duration, take in
             guard let self, take == self.generation, case .recording = self.phase else { return }
             if !self.micReady {
                 self.micReady = true
                 self.microphoneStartTask?.cancel()
                 self.startPreview(gen: take)
             }
-            self.levels.removeFirst()
-            self.levels.append(level)
-            if level >= self.speechLevel { self.speechDuration += duration }
+            self.updateWaveform(meanSquare: meanSquare, duration: duration)
+            if meanSquare >= self.speechMeanSquare { self.speechDuration += duration }
         }
         hotkeys.onEvent = { [weak self] in self?.handle($0) }
+    }
+
+    /// Accumulate audio energy over each display interval, carrying any overlap into the next bar.
+    private func updateWaveform(meanSquare: Double, duration: TimeInterval) {
+        var remaining = duration
+        var needed = Self.waveformInterval - waveformDuration
+        while remaining >= needed {
+            waveformEnergy += meanSquare * needed
+            let db = 10 * log10(max(waveformEnergy / Self.waveformInterval, 1e-12))
+            let level = Float(min(max((db + 50) / 50, 0), 1))
+            levels = Array(levels.dropFirst()) + [level]
+            remaining -= needed
+            waveformDuration = 0
+            waveformEnergy = 0
+            needed = Self.waveformInterval
+        }
+        waveformDuration += remaining
+        waveformEnergy += meanSquare * remaining
     }
 
     /// Global monitors only take effect after re-registering once Accessibility is granted
@@ -150,6 +186,8 @@ final class Controller: ObservableObject {
         transcribeTask?.cancel()
         pendingTask?.cancel()
         levels = Array(repeating: 0, count: Self.barCount)
+        waveformDuration = 0
+        waveformEnergy = 0
         speechDuration = 0
         micReady = false
         // Show the HUD before starting the microphone, so a press gets immediate feedback
@@ -206,8 +244,10 @@ final class Controller: ObservableObject {
         let gen = generation
         microphoneStartTask?.cancel()
         previewTask?.cancel()
+        // Reserve the upper half of the bar for smart summary when enabled so the handoff feels continuous
+        let ceiling = Pref.smartSummaryActive ? 0.58 : 0.92
         // Show the progress bar between stopping and the result; recalibrate from the actual length in the stop callback
-        phase = .transcribing(started: Date(), expected: 0.5)
+        phase = .transcribing(ProgressState(started: Date(), expected: 0.5, from: 0, ceiling: ceiling))
         recorder.stop { [weak self] wav, seconds in
             guard let self, gen == self.generation else { return }
             guard seconds >= 0.3 else {
@@ -221,7 +261,14 @@ final class Controller: ObservableObject {
             }
             // Measured locally: about 0.03 s + 0.07 s per second of audio; remote adds a network round trip
             let expected = 0.15 + 0.07 * seconds + (Pref.connectionMode == .remote ? 0.15 : 0)
-            self.phase = .transcribing(started: Date(), expected: expected)
+            let now = Date()
+            let currentFrom: Double
+            if case .transcribing(let prev) = self.phase {
+                currentFrom = prev.fraction(at: now)
+            } else {
+                currentFrom = 0
+            }
+            self.phase = .transcribing(ProgressState(started: now, expected: expected, from: currentFrom, ceiling: ceiling))
             self.transcribeTask?.cancel()
             self.transcribeTask = Task { await self.transcribe(wav, gen: gen) }
         }
@@ -239,10 +286,16 @@ final class Controller: ObservableObject {
             }
             let text: String
             if Pref.smartSummaryActive {
-                // Keep the HUD responsive while waiting on the fast LLM; fall back to raw speech + local punctuation
-                // on any gateway error so dictated words are never lost
-                let started = Date()
-                phase = .polishing(started: started, expected: 1.2)
+                // Continue the same progress bar from the exact ASR handoff point; fall back to raw speech +
+                // local punctuation on any gateway error so dictated words are never lost
+                let now = Date()
+                let handoff: Double
+                if case .transcribing(let prev) = phase {
+                    handoff = prev.fraction(at: now)
+                } else {
+                    handoff = 0.5
+                }
+                phase = .polishing(ProgressState(started: now, expected: 0.9, from: handoff, ceiling: 0.92))
                 do {
                     let polished = try await TextPolisher.polish(trimmed)
                     guard gen == generation else { return }
@@ -317,11 +370,12 @@ final class Controller: ObservableObject {
     private func finishWithDone() {
         // Coming straight from transcribing or polishing, continue filling from the bar's current position;
         // coming from the click wait, the bar isn't on screen, so show it full
+        let now = Date()
         switch phase {
-        case .transcribing(let started, let expected), .polishing(let started, let expected):
-            show(.done(started: started, expected: expected, finished: Date()), for: 0.35)
+        case .transcribing(let progress), .polishing(let progress):
+            show(.done(from: progress.fraction(at: now), finished: now), for: 0.35)
         default:
-            show(.done(started: .distantPast, expected: 1, finished: .distantPast), for: 0.35)
+            show(.done(from: 1, finished: .distantPast), for: 0.35)
         }
     }
 

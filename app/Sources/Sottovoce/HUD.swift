@@ -76,6 +76,12 @@ private struct HUDView: View {
     /// Waveform and progress bar share the same width, so the layout doesn't jump from recording to transcribing
     static let contentWidth: CGFloat = 96
 
+    /// Coarse right-slot grouping so recording -> progress crossfades smoothly while transcribing -> polishing -> done
+    /// keeps the exact same ProgressBar view identity alive without resetting
+    private enum ContentStage: Equatable {
+        case idle, recording, progress, message
+    }
+
     var body: some View {
         VStack {
             Spacer(minLength: 0)
@@ -86,41 +92,21 @@ private struct HUDView: View {
 
     private var capsule: some View {
         HStack(spacing: 10) {
-            switch controller.phase {
-            case .recording(let handsFree):
-                // Hands-free recording uses a different icon of the same width
-                Image(systemName: handsFree ? "mic.badge.plus" : "mic.fill").frame(width: 18)
-                if controller.micReady {
-                    Waveform(levels: controller.levels)
-                } else {
-                    MicStarting()
-                }
-            case .transcribing(let started, let expected):
-                Image(systemName: "waveform").frame(width: 18)
-                ProgressBar(started: started, expected: expected)
-            case .polishing(let started, let expected):
-                Image(systemName: "sparkles").frame(width: 18)
-                ProgressBar(started: started, expected: expected)
-            case .done(let started, let expected, let finished):
-                DoneCheck().frame(width: 18)
-                ProgressBar(started: started, expected: expected, finished: finished)
-            case .pending:
-                Image(systemName: "cursorarrow.click.2").frame(width: 18)
-                Text("Click a text field").foregroundStyle(.secondary)
-            case .notice(let message):
-                Image(systemName: "doc.on.clipboard").frame(width: 18)
-                Text(message).lineLimit(1)
-            case .failed(let message):
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow).frame(width: 18)
-                Text(message).lineLimit(1)
-            case .idle:
-                EmptyView()
+            if let symbol = iconSymbol {
+                Image(systemName: symbol)
+                    .fontWeight(isDone ? .bold : .medium)
+                    .foregroundStyle(isFailed ? AnyShapeStyle(.yellow) : AnyShapeStyle(.primary))
+                    .frame(width: 18)
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(.spring(response: 0.28, dampingFraction: 0.78), value: symbol)
             }
+            contentSlot
         }
         .font(.system(size: 14, weight: .medium))
         // All states share one width so the capsule doesn't resize on switch; long text is truncated
         .frame(width: Self.width, height: 44)
         .modifier(Glass())
+        .overlay(RimTrace(active: isPolishing))
         // Summon: the capsule grows in from slightly smaller and transparent, anchored at the bottom edge so it
         // never clips. Recording starts on the press regardless; this only smooths how the HUD arrives
         .scaleEffect(shown ? 1 : 0.82, anchor: .bottom)
@@ -128,53 +114,190 @@ private struct HUDView: View {
         .animation(.spring(response: 0.32, dampingFraction: 0.72), value: shown)
     }
 
+    @ViewBuilder private var contentSlot: some View {
+        ZStack {
+            switch contentStage {
+            case .recording:
+                Group {
+                    if controller.micReady {
+                        Waveform(levels: controller.levels)
+                    } else {
+                        MicStarting()
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            case .progress:
+                if let barState {
+                    ProgressBar(state: barState)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            case .message:
+                messageContent
+                    .transition(.opacity)
+            case .idle:
+                EmptyView()
+            }
+        }
+        .frame(width: contentStage == .message ? nil : Self.contentWidth, height: 22)
+        .animation(.easeInOut(duration: 0.22), value: contentStage)
+    }
+
+    @ViewBuilder private var messageContent: some View {
+        switch controller.phase {
+        case .pending:
+            Text("Click a text field").foregroundStyle(.secondary).lineLimit(1)
+        case .notice(let message):
+            Text(message).lineLimit(1)
+        case .failed(let message):
+            Text(message).lineLimit(1)
+        default:
+            EmptyView()
+        }
+    }
+
+    private var contentStage: ContentStage {
+        switch controller.phase {
+        case .idle: return .idle
+        case .recording: return .recording
+        case .transcribing, .polishing, .done: return .progress
+        case .pending, .notice, .failed: return .message
+        }
+    }
+
+    private var iconSymbol: String? {
+        switch controller.phase {
+        case .idle: return nil
+        case .recording(let handsFree): return handsFree ? "mic.badge.plus" : "mic.fill"
+        case .transcribing: return "waveform"
+        case .polishing: return "sparkles"
+        case .done: return "checkmark"
+        case .pending: return "cursorarrow.click.2"
+        case .notice: return "doc.on.clipboard"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var barState: ProgressBar.State? {
+        switch controller.phase {
+        case .transcribing(let progress), .polishing(let progress):
+            return .active(progress)
+        case .done(let from, let finished):
+            return .done(from: from, finished: finished)
+        default:
+            return nil
+        }
+    }
+
+    private var isPolishing: Bool {
+        if case .polishing = controller.phase { return true }
+        return false
+    }
+
+    private var isDone: Bool {
+        if case .done = controller.phase { return true }
+        return false
+    }
+
+    private var isFailed: Bool {
+        if case .failed = controller.phase { return true }
+        return false
+    }
+
     private var shown: Bool {
         controller.phase != .idle
     }
 }
 
-/// Checkmark on completion: pops from small to normal size. The capsule itself doesn't scale, because it sits on
-/// the window's bottom edge and growing it would clip its bottom
-private struct DoneCheck: View {
-    @State private var popped = false
+/// Subtle specular highlight gliding along the capsule's Liquid Glass rim during smart summary.
+/// Only mounts its TimelineView while active, so idle CPU stays zero.
+private struct RimTrace: View {
+    let active: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var started = Date()
 
     var body: some View {
-        Image(systemName: "checkmark").fontWeight(.bold)
-            .scaleEffect(popped ? 1 : 0.5)
-            .onAppear {
-                withAnimation(.spring(response: 0.22, dampingFraction: 0.55)) { popped = true }
+        Group {
+            if active {
+                TimelineView(.animation) { ctx in
+                    let t = ctx.date.timeIntervalSince(started)
+                    let angle = Angle.degrees((t / 1.9).truncatingRemainder(dividingBy: 1) * 360)
+                    let peak: Color = colorScheme == .dark ? .white.opacity(0.68) : .primary.opacity(0.38)
+                    let tail: Color = colorScheme == .dark ? .white.opacity(0.22) : .primary.opacity(0.14)
+                    let halo: Color = colorScheme == .dark ? .white.opacity(0.26) : .primary.opacity(0.14)
+
+                    Capsule()
+                        .strokeBorder(
+                            AngularGradient(
+                                gradient: Gradient(stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .clear, location: 0.72),
+                                    .init(color: tail, location: 0.84),
+                                    .init(color: peak, location: 0.92),
+                                    .init(color: tail, location: 0.97),
+                                    .init(color: .clear, location: 1.0),
+                                ]),
+                                center: .center,
+                                angle: angle
+                            ),
+                            lineWidth: 1.25
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    AngularGradient(
+                                        gradient: Gradient(stops: [
+                                            .init(color: .clear, location: 0.0),
+                                            .init(color: .clear, location: 0.78),
+                                            .init(color: halo, location: 0.92),
+                                            .init(color: .clear, location: 1.0),
+                                        ]),
+                                        center: .center,
+                                        angle: angle
+                                    ),
+                                    lineWidth: 2.5
+                                )
+                                .blur(radius: 2)
+                        )
+                        .clipShape(Capsule())
+                }
+                .onAppear { started = Date() }
+                .transition(.opacity)
             }
+        }
+        .animation(.easeInOut(duration: 0.28), value: active)
+        .allowsHitTesting(false)
     }
 }
 
-/// Finalizing progress bar: the server reports no progress, so it advances by the estimated duration,
-/// approaching 92%. When the result arrives it eases from the current position to full instead of jumping;
-/// if expected is underestimated it just crawls near the end rather than sticking at full
+/// Finalizing progress bar: advances along a single continuous track across transcription and smart summary,
+/// then eases out to full when the result arrives.
 private struct ProgressBar: View {
-    let started: Date
-    let expected: TimeInterval
-    /// When the result arrived; nil while still transcribing
-    var finished: Date? = nil
+    enum State: Equatable {
+        case active(Controller.ProgressState)
+        case done(from: Double, finished: Date)
+    }
+
+    let state: State
     private let width = HUDView.contentWidth
     private static let fillDuration: TimeInterval = 0.2
-
-    /// Estimated progress at a moment during transcription
-    private func estimate(at date: Date) -> Double {
-        0.92 * (1 - exp(-2.3 * date.timeIntervalSince(started) / max(expected, 0.1)))
-    }
 
     var body: some View {
         TimelineView(.animation) { ctx in
             let p: Double = {
-                guard let finished else { return estimate(at: ctx.date) }
-                let from = estimate(at: finished)
-                let k = min(max(ctx.date.timeIntervalSince(finished) / Self.fillDuration, 0), 1)
-                // Cubic ease-out: starts at roughly the transcribing pace and slows toward the end
-                return from + (1 - from) * (1 - pow(1 - k, 3))
+                switch state {
+                case .active(let progress):
+                    return progress.fraction(at: ctx.date)
+                case .done(let from, let finished):
+                    guard finished != .distantPast else { return 1 }
+                    let k = min(max(ctx.date.timeIntervalSince(finished) / Self.fillDuration, 0), 1)
+                    // Cubic ease-out: starts at roughly the current pace and settles smoothly to full
+                    return from + (1 - from) * (1 - pow(1 - k, 3))
+                }
             }()
+            let clamped = min(max(p, 0), 1)
             ZStack(alignment: .leading) {
                 Capsule().fill(.primary.opacity(0.15))
-                Capsule().fill(.primary).frame(width: max(6, width * p))
+                Capsule().fill(.primary).frame(width: max(6, width * clamped))
             }
             .frame(width: width, height: 6)
         }
