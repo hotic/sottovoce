@@ -91,6 +91,10 @@ enum Pref {
     static let smartSummaryAPIKey = "smartSummaryAPIKey"
     static let smartSummaryModel = "smartSummaryModel"
     static let smartSummaryPrompt = "smartSummaryPrompt"
+    static let smartSummaryFastURL = "smartSummaryFastURL"
+    static let smartSummaryFastAPIKey = "smartSummaryFastAPIKey"
+    static let smartSummaryFastModel = "smartSummaryFastModel"
+    static let smartSummaryFastRequireLoaded = "smartSummaryFastRequireLoaded"
     /// Set once the welcome window's last step is done
     static let onboarded = "onboarded"
     /// The user chose a model and started the first download; until then nothing is downloaded on its own
@@ -131,6 +135,10 @@ enum Pref {
             smartSummaryAPIKey: "",
             smartSummaryModel: "",
             smartSummaryPrompt: "",
+            smartSummaryFastURL: "",
+            smartSummaryFastAPIKey: "",
+            smartSummaryFastModel: "",
+            smartSummaryFastRequireLoaded: true,
             serverPort: defaultPort,
             onboarded: false,
             downloadApproved: false,
@@ -175,14 +183,12 @@ enum Pref {
         return UserDefaults.standard.string(forKey: remoteToken)?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
-    /// Smart summary runs only when enabled and both the gateway address and model name are filled in;
-    /// the API key may be empty for local OpenAI-compatible gateways
+    /// Smart summary runs when enabled and either the main gateway or the fast local gateway has both URL
+    /// and model filled in; the API key may be empty for local OpenAI-compatible gateways
     static var smartSummaryActive: Bool {
         let d = UserDefaults.standard
         guard d.bool(forKey: smartSummaryEnabled) else { return false }
-        let url = d.string(forKey: smartSummaryURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let model = d.string(forKey: smartSummaryModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !url.isEmpty && !model.isEmpty
+        return smartSummaryConfig.isConfigured || (smartSummaryFastConfig?.isConfigured == true)
     }
 
     static var smartSummaryConfig: TextPolisher.Config {
@@ -194,5 +200,24 @@ enum Pref {
             model: d.string(forKey: smartSummaryModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             prompt: customPrompt.isEmpty ? TextPolisher.defaultPrompt : customPrompt
         )
+    }
+
+    /// Optional low-latency LAN gateway tried before the main gateway; nil when not configured
+    static var smartSummaryFastConfig: TextPolisher.Config? {
+        let d = UserDefaults.standard
+        let url = d.string(forKey: smartSummaryFastURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = d.string(forKey: smartSummaryFastModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !url.isEmpty, !model.isEmpty else { return nil }
+        let customPrompt = d.string(forKey: smartSummaryPrompt)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return TextPolisher.Config(
+            baseURL: url,
+            apiKey: d.string(forKey: smartSummaryFastAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            model: model,
+            prompt: customPrompt.isEmpty ? TextPolisher.defaultPrompt : customPrompt
+        )
+    }
+
+    static var smartSummaryFastOnlyWhenLoaded: Bool {
+        UserDefaults.standard.bool(forKey: smartSummaryFastRequireLoaded)
     }
 }

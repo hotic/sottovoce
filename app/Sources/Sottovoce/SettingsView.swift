@@ -33,6 +33,10 @@ struct SettingsView: View {
     @AppStorage(Pref.smartSummaryAPIKey) private var smartSummaryAPIKey = ""
     @AppStorage(Pref.smartSummaryModel) private var smartSummaryModel = ""
     @AppStorage(Pref.smartSummaryPrompt) private var smartSummaryPrompt = ""
+    @AppStorage(Pref.smartSummaryFastURL) private var smartSummaryFastURL = ""
+    @AppStorage(Pref.smartSummaryFastAPIKey) private var smartSummaryFastAPIKey = ""
+    @AppStorage(Pref.smartSummaryFastModel) private var smartSummaryFastModel = ""
+    @AppStorage(Pref.smartSummaryFastRequireLoaded) private var smartSummaryFastRequireLoaded = true
 
     @State private var devices: [AudioInputDevice] = []
     @State private var accessibility = AXIsProcessTrusted()
@@ -41,10 +45,13 @@ struct SettingsView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var tab = SettingsTab.general
     @State private var addresses: [String] = []
+    @State private var showFastGateway = false
     @State private var showPromptEditor = false
     @State private var promptDraft = ""
     @State private var polishTest: PolishTestState = .idle
     @State private var polishTestTask: Task<Void, Never>?
+    @State private var fastTest: PolishTestState = .idle
+    @State private var fastTestTask: Task<Void, Never>?
 
     private let poll = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -80,6 +87,7 @@ struct SettingsView: View {
         }
         .onDisappear {
             polishTestTask?.cancel()
+            fastTestTask?.cancel()
         }
         .onReceive(poll) { _ in Task { await refresh() } }
     }
@@ -200,6 +208,42 @@ struct SettingsView: View {
         }
 
         Section {
+            DisclosureGroup(isExpanded: $showFastGateway) {
+                TextField("Gateway URL", text: $smartSummaryFastURL, prompt: Text(verbatim: "http://gpu-host:30000/v1"))
+                    .onChange(of: smartSummaryFastURL) { resetFastTestIfNeeded() }
+                SecureField("API Key", text: $smartSummaryFastAPIKey, prompt: Text("Optional"))
+                    .onChange(of: smartSummaryFastAPIKey) { resetFastTestIfNeeded() }
+                TextField("Model", text: $smartSummaryFastModel, prompt: Text(verbatim: "Qwen4-35B-A3B"))
+                    .onChange(of: smartSummaryFastModel) { resetFastTestIfNeeded() }
+                Toggle(isOn: $smartSummaryFastRequireLoaded) {
+                    Text("Only when model is already loaded")
+                    Text("Skip if the model isn't in memory, so it won't hijack the GPU").lineLimit(1)
+                }
+                .onChange(of: smartSummaryFastRequireLoaded) { resetFastTestIfNeeded() }
+                fastPolishTestRow
+            } label: {
+                HStack {
+                    Text("Fast local gateway")
+                    Spacer()
+                    Text(fastGatewaySummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showFastGateway.toggle()
+                    }
+                }
+            }
+        } footer: {
+            if showFastGateway {
+                footnote(String(localized: "Tried first over LAN; automatically falls back to the main gateway if unreachable or unloaded."))
+            }
+        }
+
+        Section {
             DisclosureGroup(isExpanded: $showPromptEditor) {
                 VStack(alignment: .leading, spacing: 8) {
                     TextEditor(text: $promptDraft)
@@ -256,6 +300,12 @@ struct SettingsView: View {
         return trimmed.isEmpty || trimmed == TextPolisher.defaultPrompt
     }
 
+    private var fastGatewaySummary: String {
+        let url = smartSummaryFastURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = smartSummaryFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!url.isEmpty && !model.isEmpty) ? model : String(localized: "Off")
+    }
+
     @ViewBuilder private var polishTestRow: some View {
         HStack(spacing: 10) {
             switch polishTest {
@@ -292,6 +342,12 @@ struct SettingsView: View {
                     Text("Test failed")
                     Text(verbatim: message).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(message)
                 }
+            case .standby(let hint):
+                Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary)
+                VStack(alignment: .leading) {
+                    Text("Model not currently loaded")
+                    Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             Spacer()
             Button("Test") { runPolishTest() }
@@ -301,10 +357,59 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder private var fastPolishTestRow: some View {
+        HStack(spacing: 10) {
+            switch fastTest {
+            case .idle:
+                VStack(alignment: .leading) {
+                    Text("Connection test")
+                    Text("Check fast local gateway")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .testing:
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading) {
+                    Text("Testing gateway…")
+                    Text(verbatim: smartSummaryFastModel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .ok(let ms, let sample):
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                VStack(alignment: .leading) {
+                    Text("Connected (\(ms) ms)")
+                    Text(verbatim: sample).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(sample)
+                }
+            case .standby(let hint):
+                Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary)
+                VStack(alignment: .leading) {
+                    Text("Model not currently loaded")
+                    Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .failed(let message):
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading) {
+                    Text("Test failed")
+                    Text(verbatim: message).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(message)
+                }
+            }
+            Spacer()
+            Button("Test") { runFastPolishTest() }
+                .disabled(fastTest == .testing ||
+                          smartSummaryFastURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          smartSummaryFastModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
     private func resetPolishTestIfNeeded() {
         if polishTest != .idle {
             polishTestTask?.cancel()
             polishTest = .idle
+        }
+    }
+
+    private func resetFastTestIfNeeded() {
+        if fastTest != .idle {
+            fastTestTask?.cancel()
+            fastTest = .idle
         }
     }
 
@@ -324,6 +429,39 @@ struct SettingsView: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 polishTest = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func runFastPolishTest() {
+        fastTestTask?.cancel()
+        guard let config = Pref.smartSummaryFastConfig else { return }
+        let requireLoaded = smartSummaryFastRequireLoaded
+        fastTest = .testing
+        fastTestTask = Task {
+            let probe = await TextPolisher.probeFastGateway(config: config, requireLoaded: requireLoaded, timeout: 1.5)
+            guard !Task.isCancelled else { return }
+            switch probe {
+            case .unreachable:
+                fastTest = .failed(String(localized: "Can't reach the summary gateway"))
+                return
+            case .notLoaded:
+                fastTest = .standby(String(localized: "Will fall back to the main gateway"))
+                return
+            case .ready:
+                break
+            }
+            let started = Date()
+            do {
+                let result = try await TextPolisher.polish(TextPolisher.testSample, config: config, timeout: 5)
+                guard !Task.isCancelled else { return }
+                let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+                fastTest = .ok(ms: ms, sample: result.isEmpty ? String(localized: "(empty output)") : result)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                fastTest = .failed(error.localizedDescription)
             }
         }
     }
@@ -597,6 +735,7 @@ private enum PolishTestState: Equatable {
     case idle
     case testing
     case ok(ms: Int, sample: String)
+    case standby(String)
     case failed(String)
 }
 

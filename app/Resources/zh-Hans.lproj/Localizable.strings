@@ -30,6 +30,7 @@
 "Invalid API key" = "API Key 无效";
 "Summary gateway returned %lld" = "智能总结网关返回 %lld";
 "Unexpected response from summary gateway" = "智能总结网关返回格式异常";
+"Fast local gateway is unavailable" = "本地优先网关不可用";
 
 /* Settings tabs */
 "General" = "通用";
@@ -100,6 +101,15 @@
 "Test failed" = "测试失败";
 "Test" = "测试";
 "(empty output)" = "（空输出）";
+"Fast local gateway" = "本地优先网关";
+"Off" = "未配置";
+"Optional" = "可选";
+"Only when model is already loaded" = "仅在模型已加载时使用";
+"Skip if the model isn't in memory, so it won't hijack the GPU" = "模型未加载时自动跳过，不抢占显卡";
+"Tried first over LAN; automatically falls back to the main gateway if unreachable or unloaded." = "优先走局域网加速；不可达或模型未加载时自动回退到主网关";
+"Check fast local gateway" = "测试本地优先网关";
+"Model not currently loaded" = "模型当前未加载";
+"Will fall back to the main gateway" = "将自动回退到主网关";
 
 /* Server page */
 "Connection" = "连接方式";

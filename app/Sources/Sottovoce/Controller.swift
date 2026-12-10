@@ -205,6 +205,8 @@ final class Controller: ObservableObject {
         waveformEnergy = 0
         speechDuration = 0
         micReady = false
+        // Hide cold TCP/TLS handshake to the polish gateway behind speech
+        if Pref.smartSummaryActive { TextPolisher.prewarm() }
         // Show the HUD before starting the microphone, so a press gets immediate feedback
         phase = .recording(handsFree: false)
         microphoneStartTask = Task { [weak self, microphoneStartTimeout] in
@@ -393,7 +395,7 @@ final class Controller: ObservableObject {
                 }
                 phase = .polishing(ProgressState(started: now, expected: 0.9, from: handoff, ceiling: 0.92))
                 do {
-                    let polished = try await TextPolisher.polish(trimmed)
+                    let polished = try await TextPolisher.polishWithFallback(trimmed)
                     guard gen == generation else { return }
                     text = polished
                 } catch {
