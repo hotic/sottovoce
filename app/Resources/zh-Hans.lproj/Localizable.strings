@@ -24,11 +24,18 @@
 "Can't reach the transcription service" = "连不上识别服务";
 "Invalid token" = "令牌错误";
 "Transcription service returned %lld" = "识别服务返回 %lld";
+"Model name is empty" = "未填写模型名称";
+"Invalid gateway address" = "网关地址无效";
+"Can't reach the summary gateway" = "连不上智能总结网关";
+"Invalid API key" = "API Key 无效";
+"Summary gateway returned %lld" = "智能总结网关返回 %lld";
+"Unexpected response from summary gateway" = "智能总结网关返回格式异常";
 
 /* Settings tabs */
 "General" = "通用";
 "Shortcut" = "快捷键";
 "Dictation" = "听写";
+"Polish" = "整理";
 "Server" = "服务";
 
 /* General page */
@@ -69,8 +76,30 @@
 "Add full punctuation" = "添加完整标点";
 "Drop trailing punctuation" = "省略句末标点";
 "Spaces instead of punctuation" = "空格代替标点";
+"Handled by Smart Summary while enabled" = "开启智能总结时由模型负责";
 "Keep result on clipboard" = "识别结果留在剪贴板";
 "In case pasting fails or you cancel" = "插入失败或取消时还能再粘贴";
+
+/* Polish page */
+"Smart summary" = "智能总结";
+"Clean up filler words, self-corrections, and formatting" = "用快速模型去口语、纠错并自动整理排版";
+"Gateway URL" = "网关地址";
+"API Key" = "API Key";
+"OpenAI-compatible /chat/completions, non-thinking by default. Falls back to raw text on error." = "OpenAI 兼容协议，默认不思考；请求失败时自动回退原文";
+"System prompt" = "系统提示词";
+"Default" = "默认";
+"Custom" = "自定义";
+"Concise prompt optimized for fast models" = "精简提示词，专为快速模型优化";
+"Reset to Default" = "恢复默认";
+"Incomplete configuration" = "配置不完整";
+"Enter the gateway URL and model name to enable" = "请填写网关地址和模型名称以启用";
+"Connection test" = "连接测试";
+"Non-thinking mode (reasoning_effort: none)" = "默认不思考（reasoning_effort: none）";
+"Testing gateway…" = "正在测试网关…";
+"Connected (%lld ms)" = "连接正常（%lld ms）";
+"Test failed" = "测试失败";
+"Test" = "测试";
+"(empty output)" = "（空输出）";
 
 /* Server page */
 "Connection" = "连接方式";

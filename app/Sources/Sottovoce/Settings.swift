@@ -86,6 +86,11 @@ enum Pref {
     static let model = "model"
     static let shareServer = "shareServer"
     static let shareToken = "shareToken"
+    static let smartSummaryEnabled = "smartSummaryEnabled"
+    static let smartSummaryURL = "smartSummaryURL"
+    static let smartSummaryAPIKey = "smartSummaryAPIKey"
+    static let smartSummaryModel = "smartSummaryModel"
+    static let smartSummaryPrompt = "smartSummaryPrompt"
     /// Set once the welcome window's last step is done
     static let onboarded = "onboarded"
     /// The user chose a model and started the first download; until then nothing is downloaded on its own
@@ -121,6 +126,11 @@ enum Pref {
             model: SpeechModel.accurate.rawValue,
             shareServer: false,
             shareToken: "",
+            smartSummaryEnabled: false,
+            smartSummaryURL: "",
+            smartSummaryAPIKey: "",
+            smartSummaryModel: "",
+            smartSummaryPrompt: "",
             serverPort: defaultPort,
             onboarded: false,
             downloadApproved: false,
@@ -163,5 +173,26 @@ enum Pref {
     static var token: String {
         guard connectionMode == .remote else { return "" }
         return UserDefaults.standard.string(forKey: remoteToken)?.trimmingCharacters(in: .whitespaces) ?? ""
+    }
+
+    /// Smart summary runs only when enabled and both the gateway address and model name are filled in;
+    /// the API key may be empty for local OpenAI-compatible gateways
+    static var smartSummaryActive: Bool {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: smartSummaryEnabled) else { return false }
+        let url = d.string(forKey: smartSummaryURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = d.string(forKey: smartSummaryModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !url.isEmpty && !model.isEmpty
+    }
+
+    static var smartSummaryConfig: TextPolisher.Config {
+        let d = UserDefaults.standard
+        let customPrompt = d.string(forKey: smartSummaryPrompt)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return TextPolisher.Config(
+            baseURL: d.string(forKey: smartSummaryURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            apiKey: d.string(forKey: smartSummaryAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            model: d.string(forKey: smartSummaryModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            prompt: customPrompt.isEmpty ? TextPolisher.defaultPrompt : customPrompt
+        )
     }
 }

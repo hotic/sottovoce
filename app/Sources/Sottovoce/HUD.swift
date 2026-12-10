@@ -98,6 +98,9 @@ private struct HUDView: View {
             case .transcribing(let started, let expected):
                 Image(systemName: "waveform").frame(width: 18)
                 ProgressBar(started: started, expected: expected)
+            case .polishing(let started, let expected):
+                Image(systemName: "sparkles").frame(width: 18)
+                ProgressBar(started: started, expected: expected)
             case .done(let started, let expected, let finished):
                 DoneCheck().frame(width: 18)
                 ProgressBar(started: started, expected: expected, finished: finished)

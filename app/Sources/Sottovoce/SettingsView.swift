@@ -4,9 +4,12 @@ import Combine
 import ServiceManagement
 import SwiftUI
 
-/// Settings window: a segmented control at the top switches between the General, Shortcut, Dictation and Server
-/// pages inside a fixed-size window. The form scrolls when its content is taller than the available space.
+/// Settings window: a segmented control at the top switches between the General, Shortcut, Dictation, Polish
+/// and Server pages. Default window size fits every page in common states; the form scrolls when taller content
+/// is expanded (such as the prompt editor or extra sharing rows).
 struct SettingsView: View {
+    static let defaultSize = NSSize(width: 480, height: 596)
+
     @ObservedObject var controller: Controller
     @ObservedObject var server: LocalServer
     @ObservedObject var updater: Updater
@@ -25,6 +28,11 @@ struct SettingsView: View {
     @AppStorage(Pref.shareServer) private var shareServer = false
     @AppStorage(Pref.shareToken) private var shareToken = ""
     @AppStorage(Pref.serverPort) private var serverPort = Pref.defaultPort
+    @AppStorage(Pref.smartSummaryEnabled) private var smartSummaryEnabled = false
+    @AppStorage(Pref.smartSummaryURL) private var smartSummaryURL = ""
+    @AppStorage(Pref.smartSummaryAPIKey) private var smartSummaryAPIKey = ""
+    @AppStorage(Pref.smartSummaryModel) private var smartSummaryModel = ""
+    @AppStorage(Pref.smartSummaryPrompt) private var smartSummaryPrompt = ""
 
     @State private var devices: [AudioInputDevice] = []
     @State private var accessibility = AXIsProcessTrusted()
@@ -33,6 +41,10 @@ struct SettingsView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var tab = SettingsTab.general
     @State private var addresses: [String] = []
+    @State private var showPromptEditor = false
+    @State private var promptDraft = ""
+    @State private var polishTest: PolishTestState = .idle
+    @State private var polishTestTask: Task<Void, Never>?
 
     private let poll = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -51,19 +63,23 @@ struct SettingsView: View {
                 case .general: generalPage
                 case .hotkey: hotkeyPage
                 case .recording: recordingPage
+                case .polish: polishPage
                 case .service: servicePage
                 }
             }
             .formStyle(.grouped)
-            // Every page fits the window, so pages never scroll and switching tabs never resizes anything
-            .scrollDisabled(true)
-            .scrollIndicators(.never)
+            .scrollIndicators(.automatic)
         }
-        // One size for every page: the window and tab bar stay put while pages are swapped
-        .frame(width: 460, height: 470, alignment: .top)
+        // Keep width fixed so the tab bar stays steady across pages, while allowing vertical resize and scrolling
+        .frame(minWidth: Self.defaultSize.width, idealWidth: Self.defaultSize.width, maxWidth: Self.defaultSize.width,
+               minHeight: 460, idealHeight: Self.defaultSize.height, maxHeight: 860, alignment: .top)
         .task {
+            promptDraft = smartSummaryPrompt.isEmpty ? TextPolisher.defaultPrompt : smartSummaryPrompt
             devices = Recorder.inputDevices()
             await refresh()
+        }
+        .onDisappear {
+            polishTestTask?.cancel()
         }
         .onReceive(poll) { _ in Task { await refresh() } }
     }
@@ -147,12 +163,167 @@ struct SettingsView: View {
                 Text("Live preview")
                 Text("Shows words in the text field while you speak").lineLimit(1)
             }
-            Picker("Punctuation", selection: $punctuation) {
+            Picker(selection: $punctuation) {
                 ForEach(PunctuationMode.allCases) { Text($0.title).tag($0.rawValue) }
+            } label: {
+                Text("Punctuation")
+                if smartSummaryEnabled {
+                    Text("Handled by Smart Summary while enabled").lineLimit(1)
+                }
             }
+            .disabled(smartSummaryEnabled)
             Toggle(isOn: $copyToClipboard) {
                 Text("Keep result on clipboard")
                 Text("In case pasting fails or you cancel").lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder private var polishPage: some View {
+        Section {
+            Toggle(isOn: $smartSummaryEnabled) {
+                Text("Smart summary")
+                Text("Clean up filler words, self-corrections, and formatting").lineLimit(1)
+            }
+        }
+
+        Section {
+            TextField("Gateway URL", text: $smartSummaryURL, prompt: Text(verbatim: "https://api.openai.com/v1"))
+                .onChange(of: smartSummaryURL) { resetPolishTestIfNeeded() }
+            SecureField("API Key", text: $smartSummaryAPIKey, prompt: Text(verbatim: "sk-…"))
+                .onChange(of: smartSummaryAPIKey) { resetPolishTestIfNeeded() }
+            TextField("Model", text: $smartSummaryModel, prompt: Text(verbatim: "gpt-4.1-mini"))
+                .onChange(of: smartSummaryModel) { resetPolishTestIfNeeded() }
+            polishTestRow
+        } footer: {
+            footnote(String(localized: "OpenAI-compatible /chat/completions, non-thinking by default. Falls back to raw text on error."))
+        }
+
+        Section {
+            DisclosureGroup(isExpanded: $showPromptEditor) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $promptDraft)
+                        .font(.system(.callout))
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(height: 150)
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.6),
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                        .onChange(of: promptDraft) { _, value in
+                            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty || trimmed == TextPolisher.defaultPrompt {
+                                smartSummaryPrompt = ""
+                            } else {
+                                smartSummaryPrompt = value
+                            }
+                        }
+                    HStack {
+                        Text("Concise prompt optimized for fast models")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Reset to Default") {
+                            smartSummaryPrompt = ""
+                            promptDraft = TextPolisher.defaultPrompt
+                        }
+                        .controlSize(.small)
+                        .disabled(isDefaultPrompt)
+                    }
+                }
+                .padding(.top, 4)
+            } label: {
+                HStack {
+                    Text("System prompt")
+                    Spacer()
+                    Text(isDefaultPrompt ? String(localized: "Default") : String(localized: "Custom"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showPromptEditor.toggle()
+                    }
+                }
+            }
+        }
+    }
+
+    private var isDefaultPrompt: Bool {
+        let trimmed = smartSummaryPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == TextPolisher.defaultPrompt
+    }
+
+    @ViewBuilder private var polishTestRow: some View {
+        HStack(spacing: 10) {
+            switch polishTest {
+            case .idle:
+                if smartSummaryEnabled && !Pref.smartSummaryActive {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading) {
+                        Text("Incomplete configuration")
+                        Text("Enter the gateway URL and model name to enable")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                } else {
+                    VStack(alignment: .leading) {
+                        Text("Connection test")
+                        Text("Non-thinking mode (reasoning_effort: none)")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            case .testing:
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading) {
+                    Text("Testing gateway…")
+                    Text(verbatim: smartSummaryModel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .ok(let ms, let sample):
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                VStack(alignment: .leading) {
+                    Text("Connected (\(ms) ms)")
+                    Text(verbatim: sample).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(sample)
+                }
+            case .failed(let message):
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading) {
+                    Text("Test failed")
+                    Text(verbatim: message).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(message)
+                }
+            }
+            Spacer()
+            Button("Test") { runPolishTest() }
+                .disabled(polishTest == .testing ||
+                          smartSummaryURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          smartSummaryModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func resetPolishTestIfNeeded() {
+        if polishTest != .idle {
+            polishTestTask?.cancel()
+            polishTest = .idle
+        }
+    }
+
+    private func runPolishTest() {
+        polishTestTask?.cancel()
+        let config = Pref.smartSummaryConfig
+        polishTest = .testing
+        polishTestTask = Task {
+            let started = Date()
+            do {
+                let result = try await TextPolisher.polish(TextPolisher.testSample, config: config)
+                guard !Task.isCancelled else { return }
+                let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+                polishTest = .ok(ms: ms, sample: result.isEmpty ? String(localized: "(empty output)") : result)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                polishTest = .failed(error.localizedDescription)
             }
         }
     }
@@ -199,9 +370,7 @@ struct SettingsView: View {
                     // One row per network, styled like the token: the address and a copy button. Tailscale is
                     // recommended because it reaches this Mac from anywhere, the LAN address only on the same network
                     ForEach(shareAddresses, id: \.address) { row in
-                        LabeledContent {
-                            copyable(shareURL(row.address))
-                        } label: {
+                        copyableRow(shareURL(row.address)) {
                             HStack(spacing: 6) {
                                 Text(row.tailscale ? "Tailscale" : "LAN")
                                 if row.tailscale && shareAddresses.count > 1 {
@@ -268,8 +437,8 @@ struct SettingsView: View {
     @ViewBuilder private var shareTokenRow: some View {
         switch server.share {
         case .ready(let token, let external):
-            LabeledContent("Token") {
-                copyable(token)
+            copyableRow(token) {
+                Text("Token")
             }
             if external {
                 footnote(String(localized: "Started outside the app; this is its token"))
@@ -297,13 +466,27 @@ struct SettingsView: View {
         return [lan, tailscale].compactMap { $0 }
     }
 
-    /// A value to hand to another Mac: monospaced, selectable, with a copy button
+    /// Single-line row with a fixed label on the left and a copyable value on the right; avoids LabeledContent
+    /// stacking long tokens onto two lines and overflowing the form
+    private func copyableRow<Label: View>(_ value: String, @ViewBuilder label: () -> Label) -> some View {
+        HStack(spacing: 12) {
+            label()
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            copyable(value)
+        }
+    }
+
+    /// A value to hand to another Mac: monospaced, selectable, middle-truncated if long, with a copy button
     private func copyable(_ value: String) -> some View {
-        HStack {
+        HStack(spacing: 6) {
             Text(verbatim: value)
                 .font(.system(.body, design: .monospaced))
                 .lineLimit(1)
+                .truncationMode(.middle)
                 .textSelection(.enabled)
+                .help(value)
             Button {
                 copy(value)
             } label: {
@@ -348,14 +531,17 @@ struct SettingsView: View {
             let found = Recorder.inputDevices()
             if found != devices { devices = found }
         }
-        accessibility = AXIsProcessTrusted()
-        microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+        let trusted = AXIsProcessTrusted()
+        if trusted != accessibility { accessibility = trusted }
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micStatus != microphone { microphone = micStatus }
         let found = NetworkAddresses.current()
         if found != addresses { addresses = found }
         // The sharing section shows the token only after the server accepts it, but the value has to exist first
         if shareServer && shareToken.isEmpty { shareToken = Pref.serverToken }
         await server.refresh()
-        service = Pref.server.isEmpty ? .unreachable : await Transcriber.check(server: Pref.server, token: Pref.token)
+        let nextService = Pref.server.isEmpty ? .unreachable : await Transcriber.check(server: Pref.server, token: Pref.token)
+        if nextService != service { service = nextService }
     }
 
     private var serviceHint: String {
@@ -407,8 +593,15 @@ struct SettingsView: View {
     }
 }
 
+private enum PolishTestState: Equatable {
+    case idle
+    case testing
+    case ok(ms: Int, sample: String)
+    case failed(String)
+}
+
 private enum SettingsTab: String, CaseIterable, Identifiable {
-    case general, hotkey, recording, service
+    case general, hotkey, recording, polish, service
 
     var id: String { rawValue }
 
@@ -417,6 +610,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: return String(localized: "General")
         case .hotkey: return String(localized: "Shortcut")
         case .recording: return String(localized: "Dictation")
+        case .polish: return String(localized: "Polish")
         case .service: return String(localized: "Server")
         }
     }

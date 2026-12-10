@@ -143,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let plain = Self.waveIcon(filled: false), filled = Self.waveIcon(filled: true)
         controller.$phase.combineLatest(server.statePublisher).sink { [weak item] phase, state in
             switch (phase, state) {
-            case (.recording, _), (.transcribing, _):
+            case (.recording, _), (.transcribing, _), (.polishing, _):
                 item?.button?.image = filled
             case (_, .downloading(let done, let total)) where total > 0:
                 item?.button?.image = Self.waveIcon(filled: false, progress: Double(done) / Double(total))
@@ -197,7 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showSettings() {
         let created = settingsWindow == nil
         if created {
-            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             w.title = "Sottovoce"
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -207,11 +207,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // comes back where it was
         if let w = settingsWindow, !(w.contentView is NSHostingView<SettingsView>) {
             w.contentView = NSHostingView(rootView: SettingsView(controller: controller, server: server, updater: updater))
-            if created { w.center() }
+            if created {
+                w.setContentSize(SettingsView.defaultSize)
+                w.center()
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
-        // Keep the server address field from grabbing focus as soon as the window opens
+        // Keep text fields from grabbing focus as soon as the window opens
         DispatchQueue.main.async { self.settingsWindow?.makeFirstResponder(nil) }
     }
 

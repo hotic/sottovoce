@@ -12,6 +12,8 @@ final class Controller: ObservableObject {
         /// Final transcription in progress; expected is the duration estimated from the audio length,
         /// which drives the HUD progress bar
         case transcribing(started: Date, expected: TimeInterval)
+        /// Smart summary post-processing in progress after transcription finished
+        case polishing(started: Date, expected: TimeInterval)
         /// Transcribed, but focus is not in a text field; wait for the user to click into one before inserting
         case pending
         /// Inserted; the HUD progress bar fills up from where it was and then hides. started / expected carry
@@ -53,6 +55,7 @@ final class Controller: ObservableObject {
     private var dismissTimer: Timer?
     private var microphoneStartTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
+    private var transcribeTask: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
     private var pendingText = ""
     /// Preview waits for about 0.2 s of speech so the fast model doesn't transcribe short key clicks as speech.
@@ -114,6 +117,7 @@ final class Controller: ObservableObject {
             cancel()
         case (.otherKey(let code), .recording(handsFree: true)) where code == escKeyCode,
              (.otherKey(let code), .transcribing) where code == escKeyCode,
+             (.otherKey(let code), .polishing) where code == escKeyCode,
              (.otherKey(let code), .pending) where code == escKeyCode:
             cancel()
         default:
@@ -143,6 +147,7 @@ final class Controller: ObservableObject {
         generation += 1
         let gen = generation
         dismissTimer?.invalidate()
+        transcribeTask?.cancel()
         pendingTask?.cancel()
         levels = Array(repeating: 0, count: Self.barCount)
         speechDuration = 0
@@ -217,7 +222,8 @@ final class Controller: ObservableObject {
             // Measured locally: about 0.03 s + 0.07 s per second of audio; remote adds a network round trip
             let expected = 0.15 + 0.07 * seconds + (Pref.connectionMode == .remote ? 0.15 : 0)
             self.phase = .transcribing(started: Date(), expected: expected)
-            Task { await self.transcribe(wav, gen: gen) }
+            self.transcribeTask?.cancel()
+            self.transcribeTask = Task { await self.transcribe(wav, gen: gen) }
         }
     }
 
@@ -225,7 +231,29 @@ final class Controller: ObservableObject {
         do {
             let raw = try await Transcriber.transcribe(wav: wav, server: Pref.server, token: Pref.token)
             guard gen == generation else { return }
-            let text = Punctuation.apply(raw, mode: Pref.punctuationMode)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                composer.discard()
+                phase = .idle
+                return
+            }
+            let text: String
+            if Pref.smartSummaryActive {
+                // Keep the HUD responsive while waiting on the fast LLM; fall back to raw speech + local punctuation
+                // on any gateway error so dictated words are never lost
+                let started = Date()
+                phase = .polishing(started: started, expected: 1.2)
+                do {
+                    let polished = try await TextPolisher.polish(trimmed)
+                    guard gen == generation else { return }
+                    text = polished
+                } catch {
+                    guard gen == generation else { return }
+                    text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
+                }
+            } else {
+                text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
+            }
             guard !text.isEmpty else {
                 composer.discard()
                 phase = .idle
@@ -287,11 +315,12 @@ final class Controller: ObservableObject {
     }
 
     private func finishWithDone() {
-        // Coming straight from transcribing, continue filling from the bar's current position; coming from the
-        // click wait, the bar isn't on screen, so show it full
-        if case .transcribing(let started, let expected) = phase {
+        // Coming straight from transcribing or polishing, continue filling from the bar's current position;
+        // coming from the click wait, the bar isn't on screen, so show it full
+        switch phase {
+        case .transcribing(let started, let expected), .polishing(let started, let expected):
             show(.done(started: started, expected: expected, finished: Date()), for: 0.35)
-        } else {
+        default:
             show(.done(started: .distantPast, expected: 1, finished: .distantPast), for: 0.35)
         }
     }
@@ -300,6 +329,7 @@ final class Controller: ObservableObject {
         generation += 1
         microphoneStartTask?.cancel()
         previewTask?.cancel()
+        transcribeTask?.cancel()
         pendingTask?.cancel()
         pendingText = ""
         recorder.cancel(resetSession: error != nil)
