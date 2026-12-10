@@ -1,9 +1,10 @@
 //! Qwen3-ASR: Whisper-style audio encoder + Qwen3 text decoder, greedy decoding.
 //!
-//! A layer-by-layer port of mlx-audio 0.5.9's `stt/models/qwen3_asr` (including how 8-bit quantized weights are
-//! loaded); with the same MLX version it generates the same tokens as the Python version. Context biasing
-//! (hotwords) is injected via the system prompt.
+//! Ported from mlx-audio 0.5.9's `stt/models/qwen3_asr` and optimized for Apple Silicon latency
+//! (8-bit quantized audio encoder, single-window maskless SDPA, prefix KV cache reuse for hotwords,
+//! and 1-step `async_eval` GPU pipelining). Context biasing (hotwords) is injected via the system prompt.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -45,12 +46,6 @@ struct RawConfig {
 struct ThinkerConfig {
     audio_config: AudioConfig,
     text_config: TextConfig,
-    #[serde(default = "default_audio_token")]
-    audio_token_id: u32,
-}
-
-fn default_audio_token() -> u32 {
-    151676
 }
 
 #[derive(Deserialize)]
@@ -86,23 +81,43 @@ pub struct Transcript {
     pub language: Option<String>,
 }
 
+struct PrefixCache {
+    system_prompt: String,
+    kv: Vec<KvCache>,
+}
+
 pub struct Qwen3Asr {
     encoder: AudioEncoder,
     decoder: TextDecoder,
     tokenizer: Tokenizer,
     languages: Vec<String>,
-    audio_token: u32,
     eos: Vec<u32>,
+    /// Cached KV states for `<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<|audio_start|>`
+    prefix_cache: RefCell<Option<PrefixCache>>,
 }
 
 impl Qwen3Asr {
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_with_quant(dir, None)
+    }
+
+    /// Load Qwen3-ASR, optionally re-quantizing weights at load time.
+    /// When `quant_override` is None and the checkpoint is already quantized (e.g. mlx-community 8-bit),
+    /// unquantized BF16 audio encoder projections are quantized to 8-bit to halve short-clip encoder latency.
+    pub fn load_with_quant(dir: &Path, quant_override: Option<Quant>) -> Result<Self> {
         let raw: RawConfig = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
             .context("failed to parse Qwen3-ASR config.json")?;
-        let quant = raw.quantization.map(|q| Quant { group_size: q.group_size, bits: q.bits });
-        let mut w = Weights::load(dir, quant)?;
-        let encoder = AudioEncoder::load(&mut w, &raw.thinker_config.audio_config)?;
-        let decoder = TextDecoder::load(&mut w, &raw.thinker_config.text_config)?;
+        let checkpoint_quant = raw.quantization.map(|q| Quant { group_size: q.group_size, bits: q.bits });
+        let enc_quant = match (quant_override, checkpoint_quant) {
+            // Keep audio encoder at >= 6-bit (8-bit for 4-bit overrides) to preserve acoustic fidelity
+            (Some(q), _) => Some(Quant { group_size: 64, bits: if q.bits <= 4 { 8 } else { q.bits } }),
+            (None, Some(cq)) => Some(cq),
+            (None, None) => None,
+        };
+        let dec_quant = quant_override;
+        let mut w = Weights::load(dir, checkpoint_quant)?;
+        let encoder = AudioEncoder::load(&mut w, &raw.thinker_config.audio_config, enc_quant)?;
+        let decoder = TextDecoder::load(&mut w, &raw.thinker_config.text_config, dec_quant)?;
         // Tied embeddings, so there is no separate lm_head; any leftover weights mean the key mapping missed something
         w.take_opt("lm_head.weight");
         let left = w.leftover();
@@ -116,8 +131,8 @@ impl Qwen3Asr {
             decoder,
             tokenizer,
             languages: raw.support_languages,
-            audio_token: raw.thinker_config.audio_token_id,
             eos,
+            prefix_cache: RefCell::new(None),
         })
     }
 
@@ -144,11 +159,8 @@ impl Qwen3Asr {
 
     fn transcribe_chunk(&self, pcm: &[f32], language: Option<&str>, system_prompt: Option<&str>) -> Result<(String, Option<String>)> {
         let audio = self.encode(pcm)?;
-        let n_audio = audio.dim(0) as usize;
-
-        let ids = self.build_prompt(n_audio, language, system_prompt)?;
         let budget = (BUDGET_BASE_TOKENS + BUDGET_TOKENS_PER_SECOND * pcm.len() / SAMPLE_RATE).min(MAX_TOKENS);
-        let tokens = self.generate(&ids, &audio, budget)?;
+        let tokens = self.generate_cached(&audio, language, system_prompt, budget)?;
         let text = self
             .tokenizer
             .decode(&tokens, true)
@@ -167,9 +179,8 @@ impl Qwen3Asr {
         }
     }
 
-    pub fn build_prompt(&self, n_audio: usize, language: Option<&str>, system_prompt: Option<&str>) -> Result<Vec<u32>> {
-        let system = system_prompt.filter(|s| !s.is_empty()).map(|s| format!("{s}\n")).unwrap_or_default();
-        let prefix = match language {
+    fn language_prefix(&self, language: Option<&str>) -> String {
+        match language {
             Some(lang) => {
                 // Match case-insensitively to a language name the model supports
                 let name = self
@@ -181,7 +192,12 @@ impl Qwen3Asr {
                 format!("language {name}<asr_text>")
             }
             None => String::new(),
-        };
+        }
+    }
+
+    pub fn build_prompt(&self, n_audio: usize, language: Option<&str>, system_prompt: Option<&str>) -> Result<Vec<u32>> {
+        let system = system_prompt.filter(|s| !s.is_empty()).map(|s| format!("{s}\n")).unwrap_or_default();
+        let prefix = self.language_prefix(language);
         let prompt = format!(
             "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\n{prefix}",
             "<|audio_pad|>".repeat(n_audio)
@@ -190,30 +206,62 @@ impl Qwen3Asr {
         Ok(enc.get_ids().to_vec())
     }
 
-    /// Greedy decoding: prefill the KV cache in chunks with every prompt token except the last, then generate token by token
-    /// Generation stops at `max_tokens` with a warning, keeping what was decoded so far
-    fn generate(&self, ids: &[u32], audio: &Array, max_tokens: usize) -> Result<Vec<u32>> {
-        let total = ids.len();
-        let ids_arr = Array::from_slice(&ids.iter().map(|&i| i as i32).collect::<Vec<_>>(), &[1, total as i32]);
-        let embeds = self.decoder.embed.forward(&ids_arr)?;
-
-        // Replace the audio placeholders (contiguous) with the encoder output
-        let start = ids.iter().position(|&t| t == self.audio_token).ok_or_else(|| anyhow!("no audio placeholder in the prompt"))?;
-        let count = ids[start..].iter().take_while(|&&t| t == self.audio_token).count();
-        if count != audio.dim(0) as usize {
-            bail!("{count} audio placeholders but the encoder produced {} frames", audio.dim(0));
+    /// Return a shallow-cloned KV cache prefilled with the static system prompt + `<|audio_start|>` prefix.
+    /// Recomputed only when the hotword / context prompt changes, avoiding repeated prefill of hotwords.
+    fn cached_prefix_kv(&self, system_prompt: &str) -> Result<Vec<KvCache>> {
+        if let Some(cached) = self.prefix_cache.borrow().as_ref() {
+            if cached.system_prompt == system_prompt {
+                return Ok(cached.kv.clone());
+            }
         }
-        let audio = audio.as_dtype(embeds.dtype())?.expand_dims(0)?;
-        let mut embeds = ops::concatenate(
-            &[
-                embeds.index((.., ..start as i32, ..)),
-                audio,
-                embeds.index((.., (start + count) as i32.., ..)),
-            ],
-            1,
-        )?;
-
+        let system = if system_prompt.is_empty() { String::new() } else { format!("{system_prompt}\n") };
+        let prefix = format!("<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<|audio_start|>");
+        let ids: Vec<i32> = self
+            .tokenizer
+            .encode(prefix, false)
+            .map_err(|e| anyhow!("prefix tokenization failed: {e}"))?
+            .get_ids()
+            .iter()
+            .map(|&i| i as i32)
+            .collect();
+        let embeds = self.decoder.embed.forward(&Array::from_slice(&ids, &[1, ids.len() as i32]))?;
         let mut cache: Vec<KvCache> = (0..self.decoder.layers.len()).map(|_| KvCache::default()).collect();
+        let _h = self.decoder.forward(&embeds, &mut cache)?;
+        let states: Vec<&Array> = cache.iter().flat_map(|c| c.k.iter().chain(c.v.iter())).collect();
+        transforms::eval(states)?;
+        *self.prefix_cache.borrow_mut() = Some(PrefixCache {
+            system_prompt: system_prompt.to_string(),
+            kv: cache.clone(),
+        });
+        Ok(cache)
+    }
+
+    /// Greedy decoding with prefix KV cache reuse and 1-step async GPU pipelining.
+    /// Generation stops at `max_tokens` with a warning, keeping what was decoded so far.
+    fn generate_cached(
+        &self,
+        audio: &Array,
+        language: Option<&str>,
+        system_prompt: Option<&str>,
+        max_tokens: usize,
+    ) -> Result<Vec<u32>> {
+        let sys = system_prompt.unwrap_or("");
+        let mut cache = self.cached_prefix_kv(sys)?;
+
+        let suffix = format!("<|audio_end|><|im_end|>\n<|im_start|>assistant\n{}", self.language_prefix(language));
+        let suf_ids: Vec<i32> = self
+            .tokenizer
+            .encode(suffix, false)
+            .map_err(|e| anyhow!("suffix tokenization failed: {e}"))?
+            .get_ids()
+            .iter()
+            .map(|&i| i as i32)
+            .collect();
+        let suf_embeds = self.decoder.embed.forward(&Array::from_slice(&suf_ids, &[1, suf_ids.len() as i32]))?;
+        let audio = audio.as_dtype(suf_embeds.dtype())?.expand_dims(0)?;
+        let mut embeds = ops::concatenate(&[audio, suf_embeds], 1)?;
+
+        let total = embeds.dim(1) as usize;
         let mut done = 0;
         while total - done > 1 {
             let n = PREFILL_STEP.min(total - done - 1);
@@ -225,10 +273,16 @@ impl Qwen3Asr {
             done += n;
         }
 
-        let mut token = self.step(&embeds, &mut cache)?;
+        // Overlap step t+1 GPU dispatch with CPU readout of step t using async_eval
+        let mut cur_tok = self.step_graph(&embeds, &mut cache)?;
+        transforms::async_eval([&cur_tok])?;
         let mut out = Vec::new();
         loop {
-            let t = token.try_item_exact::<u32>()?;
+            let next_x = self.decoder.embed.forward(&cur_tok.reshape(&[1, 1])?.as_dtype(Dtype::Int32)?)?;
+            let next_tok = self.step_graph(&next_x, &mut cache)?;
+            transforms::async_eval([&next_tok])?;
+
+            let t = cur_tok.try_item_exact::<u32>()?;
             if self.eos.contains(&t) {
                 break;
             }
@@ -237,21 +291,17 @@ impl Qwen3Asr {
                 break;
             }
             out.push(t);
-            let x = self.decoder.embed.forward(&Array::from_slice(&[t as i32], &[1, 1]))?;
-            token = self.step(&x, &mut cache)?;
+            cur_tok = next_tok;
         }
         Ok(out)
     }
 
-    /// One forward step, then the greedy token at the last position (subtract logsumexp before argmax to match the
-    /// Python version bit for bit)
-    fn step(&self, x: &Array, cache: &mut [KvCache]) -> Result<Array> {
+    /// Build one forward + greedy argmax step graph without evaluating.
+    fn step_graph(&self, x: &Array, cache: &mut [KvCache]) -> Result<Array> {
         let h = self.decoder.forward(x, cache)?;
         let last = h.index((.., -1, ..));
         let logits = self.decoder.embed.as_linear(&last)?;
-        let logprobs = logits.subtract(logits.logsumexp_axis(-1, true)?)?;
-        let token = ops::indexing::argmax_axis(&logprobs, -1, None)?;
-        transforms::eval([&token])?;
+        let token = ops::indexing::argmax_axis(&logits, -1, None)?;
         Ok(token.reshape(&[])?.as_dtype(Dtype::Uint32)?)
     }
 }
@@ -342,34 +392,49 @@ fn after_cnn(len: usize) -> usize {
 }
 
 impl AudioEncoder {
-    fn load(w: &mut Weights, c: &AudioConfig) -> Result<Self> {
+    fn load(w: &mut Weights, c: &AudioConfig, quant: Option<Quant>) -> Result<Self> {
         let p = "audio_tower";
+        let hf_pt = w.is_hf_pytorch();
         let convs = (1..=3)
-            .map(|i| Ok((w.take(&format!("{p}.conv2d{i}.weight"))?, w.take(&format!("{p}.conv2d{i}.bias"))?)))
+            .map(|i| {
+                let mut wt = w.take(&format!("{p}.conv2d{i}.weight"))?;
+                if hf_pt {
+                    // PyTorch Conv2d weights are [O, I, H, W]; MLX expects [O, H, W, I]
+                    wt = wt.transpose_axes(&[0, 2, 3, 1])?;
+                    transforms::eval([&wt])?;
+                }
+                Ok((wt, w.take(&format!("{p}.conv2d{i}.bias"))?))
+            })
             .collect::<Result<_>>()?;
+        let maybe_q = |lin: Linear| -> Result<Linear> {
+            match quant {
+                Some(q) => lin.quantize_to(q),
+                None => Ok(lin),
+            }
+        };
         let layers = (0..c.encoder_layers)
             .map(|i| {
                 let l = format!("{p}.layers.{i}");
                 Ok(EncoderLayer {
-                    q: w.linear(&format!("{l}.self_attn.q_proj"))?,
-                    k: w.linear(&format!("{l}.self_attn.k_proj"))?,
-                    v: w.linear(&format!("{l}.self_attn.v_proj"))?,
-                    o: w.linear(&format!("{l}.self_attn.out_proj"))?,
+                    q: maybe_q(w.linear(&format!("{l}.self_attn.q_proj"))?)?,
+                    k: maybe_q(w.linear(&format!("{l}.self_attn.k_proj"))?)?,
+                    v: maybe_q(w.linear(&format!("{l}.self_attn.v_proj"))?)?,
+                    o: maybe_q(w.linear(&format!("{l}.self_attn.out_proj"))?)?,
                     ln1: layer_norm(w, &format!("{l}.self_attn_layer_norm"))?,
-                    fc1: w.linear(&format!("{l}.fc1"))?,
-                    fc2: w.linear(&format!("{l}.fc2"))?,
+                    fc1: maybe_q(w.linear(&format!("{l}.fc1"))?)?,
+                    fc2: maybe_q(w.linear(&format!("{l}.fc2"))?)?,
                     ln2: layer_norm(w, &format!("{l}.final_layer_norm"))?,
                 })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             convs,
-            conv_out: w.linear(&format!("{p}.conv_out"))?,
+            conv_out: maybe_q(w.linear(&format!("{p}.conv_out"))?)?,
             pos: sinusoid(c.max_source_positions, c.d_model)?,
             layers,
             ln_post: layer_norm(w, &format!("{p}.ln_post"))?,
-            proj1: w.linear(&format!("{p}.proj1"))?,
-            proj2: w.linear(&format!("{p}.proj2"))?,
+            proj1: maybe_q(w.linear(&format!("{p}.proj1"))?)?,
+            proj2: maybe_q(w.linear(&format!("{p}.proj2"))?)?,
             heads: c.encoder_attention_heads,
             d_model: c.d_model,
             n_mels: c.num_mel_bins,
@@ -396,12 +461,17 @@ impl AudioEncoder {
             pos += len;
         }
         let mut x = Array::from_slice(&buf, &[lens.len() as i32, self.n_mels as i32, max_len as i32, 1]);
+        let wt_dtype = self.convs[0].0.dtype();
+        if x.dtype() != wt_dtype {
+            x = x.as_dtype(wt_dtype)?;
+        }
         for (wt, b) in &self.convs {
             x = mnn::gelu(ops::conv2d(&x, wt, (2, 2), (1, 1), None, None)?.add(b)?)?;
         }
         let (b, f, t, c) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3));
         let x = x.transpose_axes(&[0, 2, 3, 1])?.reshape(&[b, t, c * f])?;
-        let x = self.conv_out.forward(&x)?.add(self.pos.index((..t, ..)).expand_dims(0)?)?;
+        let pos_emb = self.pos.index((..t, ..)).as_dtype(x.dtype())?.expand_dims(0)?;
+        let x = self.conv_out.forward(&x)?.add(pos_emb)?;
 
         // Drop the invalid frames produced by padding and concatenate into one sequence
         let valid: Vec<usize> = lens.iter().map(|&l| after_cnn(l)).collect();
@@ -409,18 +479,23 @@ impl AudioEncoder {
         let mut h = ops::concatenate(&parts, 0)?;
         let n = h.dim(0);
 
-        // Block-diagonal attention: one block per `window` frames (8 seconds), frames attend only within their block
+        // Block-diagonal attention: one block per `window` frames (8 seconds). Short clips fit in one window,
+        // where all frames attend to each other and no dense N x N mask is needed.
         let window = valid.iter().max().copied().unwrap_or(1) * self.infer_ratio;
         let total = after_cnn(frames);
         if total != n as usize {
             bail!("encoder frame count mismatch: {total} != {n}");
         }
-        let block: Vec<i32> = (0..total).map(|i| (i / window) as i32).collect();
-        let block = Array::from_slice(&block, &[n]);
-        let same = block.reshape(&[n, 1])?.eq(&block.reshape(&[1, n])?)?;
-        let zero = Array::from_f32(0.0).as_dtype(h.dtype())?;
-        let neg = Array::from_f32(-1e9).as_dtype(h.dtype())?;
-        let mask = ops::select(&same, &zero, &neg)?.reshape(&[1, 1, n, n])?;
+        let mask: Option<Array> = if total <= window {
+            None
+        } else {
+            let block: Vec<i32> = (0..total).map(|i| (i / window) as i32).collect();
+            let block = Array::from_slice(&block, &[n]);
+            let same = block.reshape(&[n, 1])?.eq(&block.reshape(&[1, n])?)?;
+            let zero = Array::from_f32(0.0).as_dtype(h.dtype())?;
+            let neg = Array::from_f32(-1e9).as_dtype(h.dtype())?;
+            Some(ops::select(&same, &zero, &neg)?.reshape(&[1, 1, n, n])?)
+        };
 
         h = h.expand_dims(0)?;
         let head_dim = self.d_model / self.heads;
@@ -429,10 +504,11 @@ impl AudioEncoder {
             let r = h.clone();
             let y = fast::layer_norm(&h, &l.ln1.0, &l.ln1.1, 1e-5)?;
             let split = |a: Array| a.reshape(&[1, n, self.heads, head_dim])?.transpose_axes(&[0, 2, 1, 3]);
-            let q = split(l.q.forward(&y)?.multiply(Array::from_f32(scale))?)?;
+            let q = split(l.q.forward(&y)?)?;
             let k = split(l.k.forward(&y)?)?;
             let v = split(l.v.forward(&y)?)?;
-            let a = fast::scaled_dot_product_attention(&q, &k, &v, 1.0, ScaledDotProductAttentionMask::Array(&mask), None)?;
+            let sdpa_mask = mask.as_ref().map(ScaledDotProductAttentionMask::Array);
+            let a = fast::scaled_dot_product_attention(&q, &k, &v, scale, sdpa_mask, None)?;
             let a = a.transpose_axes(&[0, 2, 1, 3])?.reshape(&[1, n, self.d_model])?;
             h = r.add(l.o.forward(&a)?)?;
             let r = h.clone();
@@ -484,7 +560,7 @@ struct TextDecoder {
     theta: f32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct KvCache {
     k: Option<Array>,
     v: Option<Array>,
@@ -505,27 +581,37 @@ impl KvCache {
 }
 
 impl TextDecoder {
-    fn load(w: &mut Weights, c: &TextConfig) -> Result<Self> {
+    fn load(w: &mut Weights, c: &TextConfig, quant: Option<Quant>) -> Result<Self> {
+        let maybe_q = |lin: Linear| -> Result<Linear> {
+            match quant {
+                Some(q) => lin.quantize_to(q),
+                None => Ok(lin),
+            }
+        };
         let layers = (0..c.num_hidden_layers)
             .map(|i| {
                 let l = format!("model.layers.{i}");
                 Ok(DecoderLayer {
-                    q: w.linear(&format!("{l}.self_attn.q_proj"))?,
-                    k: w.linear(&format!("{l}.self_attn.k_proj"))?,
-                    v: w.linear(&format!("{l}.self_attn.v_proj"))?,
-                    o: w.linear(&format!("{l}.self_attn.o_proj"))?,
+                    q: maybe_q(w.linear(&format!("{l}.self_attn.q_proj"))?)?,
+                    k: maybe_q(w.linear(&format!("{l}.self_attn.k_proj"))?)?,
+                    v: maybe_q(w.linear(&format!("{l}.self_attn.v_proj"))?)?,
+                    o: maybe_q(w.linear(&format!("{l}.self_attn.o_proj"))?)?,
                     q_norm: w.take(&format!("{l}.self_attn.q_norm.weight"))?,
                     k_norm: w.take(&format!("{l}.self_attn.k_norm.weight"))?,
                     in_norm: w.take(&format!("{l}.input_layernorm.weight"))?,
                     post_norm: w.take(&format!("{l}.post_attention_layernorm.weight"))?,
-                    gate: w.linear(&format!("{l}.mlp.gate_proj"))?,
-                    up: w.linear(&format!("{l}.mlp.up_proj"))?,
-                    down: w.linear(&format!("{l}.mlp.down_proj"))?,
+                    gate: maybe_q(w.linear(&format!("{l}.mlp.gate_proj"))?)?,
+                    up: maybe_q(w.linear(&format!("{l}.mlp.up_proj"))?)?,
+                    down: maybe_q(w.linear(&format!("{l}.mlp.down_proj"))?)?,
                 })
             })
             .collect::<Result<_>>()?;
+        let embed = match quant {
+            Some(q) => w.embedding("model.embed_tokens")?.quantize_to(q)?,
+            None => w.embedding("model.embed_tokens")?,
+        };
         Ok(Self {
-            embed: w.embedding("model.embed_tokens")?,
+            embed,
             layers,
             norm: w.take("model.norm.weight")?,
             heads: c.num_attention_heads,

@@ -11,6 +11,7 @@ use clap::Parser;
 
 use sottovoce::engine::Engine;
 use sottovoce::hotwords::HotwordsFile;
+use sottovoce::nn::Quant;
 use sottovoce::server::{router, AppState};
 
 #[derive(Parser)]
@@ -28,6 +29,9 @@ struct Args {
     /// Default language, e.g. zh; auto-detected when unset
     #[arg(long, env = "SOTTOVOCE_LANGUAGE")]
     language: Option<String>,
+    /// Optional load-time quantization override (e.g. 6bit, 5bit, 4bit, 4bit-g128)
+    #[arg(long, env = "SOTTOVOCE_QUANT")]
+    quant: Option<String>,
     /// Global hotwords file, one per line, changes apply immediately; pass an empty string to disable
     #[arg(long, env = "SOTTOVOCE_HOTWORDS", default_value = "~/.config/sottovoce/hotwords.txt")]
     hotwords: String,
@@ -69,7 +73,8 @@ fn main() -> Result<()> {
 
     let preview = Some(args.preview_model.as_str()).filter(|m| !m.is_empty());
     let language = args.language.filter(|l| !l.is_empty());
-    let engine = Engine::start(&args.model, preview, language)?;
+    let quant = args.quant.as_deref().map(Quant::parse).transpose()?.flatten();
+    let engine = Engine::start(&args.model, preview, language, quant)?;
     let hotwords = HotwordsFile::new(Some(args.hotwords.as_str()).filter(|p| !p.is_empty()).map(expand_home));
     let state = Arc::new(AppState { engine, token, hotwords, ffmpeg: args.ffmpeg });
 

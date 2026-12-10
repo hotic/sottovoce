@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use tokio::sync::oneshot;
 
 use crate::audio::SAMPLE_RATE;
-use crate::nn::resolve_model_dir;
+use crate::nn::{resolve_model_dir, Quant};
 use crate::qwen3_asr::Qwen3Asr;
 use crate::sensevoice::SenseVoice;
 
@@ -68,7 +68,12 @@ struct Worker {
 
 impl Engine {
     /// Start the inference thread and load the models on it; returns once loading succeeds (or fails)
-    pub fn start(model_id: &str, preview_id: Option<&str>, default_language: Option<String>) -> Result<Self> {
+    pub fn start(
+        model_id: &str,
+        preview_id: Option<&str>,
+        default_language: Option<String>,
+        quant: Option<Quant>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<bool>>();
         let (model, preview) = (model_id.to_string(), preview_id.map(str::to_string));
@@ -77,7 +82,7 @@ impl Engine {
             // reused. Unbounded, MLX keeps them all: a 2000-token generation cached 50 GB. The cap only limits what
             // is kept for reuse, never what a request can allocate
             let _ = mlx_rs::memory::set_cache_limit(CACHE_LIMIT);
-            let worker = match Worker::load(&model, preview.as_deref(), default_language) {
+            let worker = match Worker::load(&model, preview.as_deref(), default_language, quant) {
                 Ok(w) => w,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -87,7 +92,8 @@ impl Engine {
             let _ = ready_tx.send(Ok(worker.preview.is_some()));
             for (req, reply) in rx {
                 let _ = reply.send(worker.run(req));
-                // Release MLX's buffer cache so idle memory stays low
+                // Release MLX's buffer cache right after replying so clients never wait for it,
+                // while preventing buffer-pool fragmentation across back-to-back long requests
                 let _ = mlx_rs::memory::clear_cache();
             }
         })?;
@@ -103,13 +109,17 @@ impl Engine {
 }
 
 impl Worker {
-    fn load(model_id: &str, preview_id: Option<&str>, default_language: Option<String>) -> Result<Self> {
+    fn load(model_id: &str, preview_id: Option<&str>, default_language: Option<String>, quant: Option<Quant>) -> Result<Self> {
         let silence = vec![0f32; SAMPLE_RATE];
         let t = Instant::now();
-        let main = Qwen3Asr::load(&resolve_model_dir(model_id)?)?;
+        let main = Qwen3Asr::load_with_quant(&resolve_model_dir(model_id)?, quant)?;
         // Warm up once so the first request does not pay for kernel compilation
         main.transcribe(&silence, None, None)?;
-        log::info!("model loaded: {model_id} ({:.1}s)", t.elapsed().as_secs_f64());
+        let q_tag = match quant {
+            Some(q) => format!(" [quant {}bit-g{}]", q.bits, q.group_size),
+            None => String::new(),
+        };
+        log::info!("model loaded: {model_id}{q_tag} ({:.1}s)", t.elapsed().as_secs_f64());
         let preview = match preview_id {
             Some(id) => {
                 let t = Instant::now();
