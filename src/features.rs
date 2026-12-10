@@ -4,63 +4,102 @@
 //! - `kaldi_fbank`: the 80-bin Kaldi-style fbank used by SenseVoice, replicating mlx-audio's compute_fbank_kaldi
 
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
-use realfft::RealFftPlanner;
+use realfft::{RealFftPlanner, RealToComplex};
+
+/// Precomputed Whisper mel-spectrogram tables (Slaney triangular filters stored as non-zero spans, Hann window, FFT plan).
+struct WhisperMelPlan {
+    n_mels: usize,
+    spans: Vec<(usize, Vec<f64>)>,
+    window: Vec<f64>,
+    fft: Arc<dyn RealToComplex<f64>>,
+}
+
+impl WhisperMelPlan {
+    const N_FFT: usize = 400;
+    const HOP: usize = 160;
+
+    fn new(n_mels: usize) -> Self {
+        let bins = Self::N_FFT / 2 + 1;
+        let filters = slaney_mel_filters(bins, n_mels, 16000.0, 8000.0);
+        // Each triangular mel filter is non-zero over only ~5-15 of 201 bins; store only those spans.
+        let mut spans = Vec::with_capacity(n_mels);
+        for m in 0..n_mels {
+            let row = &filters[m * bins..(m + 1) * bins];
+            let first = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+            let last = row.iter().rposition(|&w| w > 0.0).map_or(first, |i| i + 1);
+            spans.push((first, row[first..last].to_vec()));
+        }
+        let window = (0..Self::N_FFT)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / Self::N_FFT as f64).cos())
+            .collect();
+        let fft = RealFftPlanner::<f64>::new().plan_fft_forward(Self::N_FFT);
+        Self { n_mels, spans, window, fft }
+    }
+
+    fn compute(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        let bins = Self::N_FFT / 2 + 1;
+        // center=True: reflect-pad n_fft/2 on each side (excluding the edge sample, like numpy reflect)
+        let half = Self::N_FFT / 2;
+        let n = pcm.len();
+        let reflect = |mut i: isize| -> f64 {
+            let last = n as isize - 1;
+            // Very short audio needs repeated reflection; callers guarantee at least 1 second, this is just a fallback
+            while i < 0 || i > last {
+                i = if i < 0 { -i } else { 2 * last - i };
+            }
+            pcm[i as usize] as f64
+        };
+        let mut padded = Vec::with_capacity(n + 2 * half);
+        for i in 0..half {
+            padded.push(reflect(i as isize - half as isize));
+        }
+        padded.extend(pcm.iter().map(|&s| s as f64));
+        for i in 0..half {
+            padded.push(reflect((n + i) as isize));
+        }
+        let frames = 1 + (padded.len() - Self::N_FFT) / Self::HOP;
+
+        let mut input = self.fft.make_input_vec();
+        let mut spectrum = self.fft.make_output_vec();
+        let mut power = vec![0f64; bins];
+
+        // Drop the last frame (log_spec[:, :-1])
+        let used = frames - 1;
+        let mut mel = vec![0f32; self.n_mels * used];
+        for t in 0..used {
+            let start = t * Self::HOP;
+            for i in 0..Self::N_FFT {
+                input[i] = padded[start + i] * self.window[i];
+            }
+            self.fft.process(&mut input, &mut spectrum).expect("FFT length is fixed, cannot fail");
+            // The numpy version stores FFT results as complex64, so real and imaginary parts are rounded to f32 first
+            for (p, c) in power.iter_mut().zip(&spectrum) {
+                let (re, im) = (c.re as f32 as f64, c.im as f32 as f64);
+                *p = re * re + im * im;
+            }
+            for (m, (k0, ws)) in self.spans.iter().enumerate() {
+                let e: f64 = ws.iter().zip(&power[*k0..*k0 + ws.len()]).map(|(w, p)| w * p).sum();
+                mel[m * used + t] = e.max(1e-10).log10() as f32;
+            }
+        }
+        // The following clamping and scaling happen in f32, matching numpy
+        let max = mel.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let out = mel.iter().map(|&v| (v.max(max - 8.0) + 4.0) / 4.0).collect();
+        (out, used)
+    }
+}
+
+static MEL_128: OnceLock<WhisperMelPlan> = OnceLock::new();
 
 /// Whisper log-mel: returns (data in row-major [n_mels][frames] layout, frame count). Frames = samples / 160
 pub fn whisper_log_mel(pcm: &[f32], n_mels: usize) -> (Vec<f32>, usize) {
-    const N_FFT: usize = 400;
-    const HOP: usize = 160;
-    let bins = N_FFT / 2 + 1;
-    let filters = slaney_mel_filters(bins, n_mels, 16000.0, 8000.0);
-
-    // center=True: reflect-pad n_fft/2 on each side (excluding the edge sample, like numpy reflect)
-    let half = N_FFT / 2;
-    let n = pcm.len();
-    let reflect = |i: isize| -> f64 {
-        let mut i = i;
-        let last = n as isize - 1;
-        // Very short audio needs repeated reflection; callers guarantee at least 1 second, this is just a fallback
-        while i < 0 || i > last {
-            i = if i < 0 { -i } else { 2 * last - i };
-        }
-        pcm[i as usize] as f64
-    };
-    let padded: Vec<f64> = (0..n + 2 * half).map(|i| reflect(i as isize - half as isize)).collect();
-    let frames = 1 + (padded.len() - N_FFT) / HOP;
-
-    // Periodic Hann window
-    let window: Vec<f64> = (0..N_FFT).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / N_FFT as f64).cos()).collect();
-    let mut planner = RealFftPlanner::<f64>::new();
-    let fft = planner.plan_fft_forward(N_FFT);
-    let mut input = fft.make_input_vec();
-    let mut spectrum = fft.make_output_vec();
-    let mut power = vec![0f64; bins];
-
-    // Drop the last frame (log_spec[:, :-1])
-    let used = frames - 1;
-    let mut mel = vec![0f32; n_mels * used];
-    for t in 0..used {
-        let start = t * HOP;
-        for i in 0..N_FFT {
-            input[i] = padded[start + i] * window[i];
-        }
-        fft.process(&mut input, &mut spectrum).expect("FFT length is fixed, cannot fail");
-        // The numpy version stores FFT results as complex64, so real and imaginary parts are rounded to f32 first
-        for (p, c) in power.iter_mut().zip(&spectrum) {
-            let (re, im) = (c.re as f32 as f64, c.im as f32 as f64);
-            *p = re * re + im * im;
-        }
-        for m in 0..n_mels {
-            let row = &filters[m * bins..(m + 1) * bins];
-            let e: f64 = row.iter().zip(&power).map(|(w, p)| w * p).sum();
-            mel[m * used + t] = e.max(1e-10).log10() as f32;
-        }
+    if n_mels == 128 {
+        MEL_128.get_or_init(|| WhisperMelPlan::new(128)).compute(pcm)
+    } else {
+        WhisperMelPlan::new(n_mels).compute(pcm)
     }
-    // The following clamping and scaling happen in f32, matching numpy
-    let max = mel.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let out = mel.iter().map(|&v| (v.max(max - 8.0) + 4.0) / 4.0).collect();
-    (out, used)
 }
 
 /// Triangular filter bank with Slaney scale and Slaney normalization, laid out [n_mels][bins] (transformers.audio_utils.mel_filter_bank)
