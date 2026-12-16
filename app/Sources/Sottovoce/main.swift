@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Pref.register()
+        Pref.syncPolishConfigToDisk()
         hud = HUD(controller: controller)
         controller.notReady = { [server] in server.notReadyMessage }
         server.start()

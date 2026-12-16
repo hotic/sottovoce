@@ -23,6 +23,44 @@ enum TextPolisher {
         case unreachable
     }
 
+    /// Sanitized polish status returned by a remote Sottovoce server's GET /v1/polish/status
+    struct RemoteStatus: Equatable, Decodable {
+        let enabled: Bool
+        let configured: Bool
+        let minSeconds: Int
+        let model: String
+        let fastModel: String
+        let fastRequireLoaded: Bool
+        let customPrompt: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, configured, model
+            case minSeconds = "min_seconds"
+            case fastModel = "fast_model"
+            case fastRequireLoaded = "fast_require_loaded"
+            case customPrompt = "custom_prompt"
+        }
+    }
+
+    enum RemoteStatusResult: Equatable {
+        case ready(RemoteStatus)
+        case unsupported
+        case unauthorized
+        case unreachable
+    }
+
+    struct RemotePolishOutput: Equatable, Decodable {
+        let text: String
+        let polished: Bool
+        let via: String
+        let elapsedMs: Int
+
+        enum CodingKeys: String, CodingKey {
+            case text, polished, via
+            case elapsedMs = "elapsed_ms"
+        }
+    }
+
     struct PolishError: LocalizedError {
         let message: String
         var errorDescription: String? { message }
@@ -93,44 +131,66 @@ enum TextPolisher {
         }
     }
 
-    /// Prefer the optional fast local gateway when it is reachable (and its model is already loaded when
-    /// `requireLoaded` is set), falling back transparently to the main gateway on any error or timeout.
+    // One budget per dictation, including the LAN probe and any parameter retries. Keep in sync with polish.rs.
+    private static let polishBudget: Duration = .seconds(2)
+    private static let fastBudget: Duration = .milliseconds(650)
+
+    /// URLRequest's idle timeout resets when bytes arrive. Cancel the whole operation at a fixed deadline instead.
+    private static func before<T: Sendable>(_ deadline: ContinuousClock.Instant,
+                                            operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        guard .now < deadline else { throw URLError(.timedOut) }
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous)
+                throw URLError(.timedOut)
+            }
+            guard let result = try await group.next(), .now < deadline else { throw URLError(.timedOut) }
+            try Task.checkCancellation()
+            return result
+        }
+    }
+
+    /// Reserve time for the main gateway only when one is configured.
     static func polishWithFallback(_ text: String,
                                    primary: Config? = Pref.smartSummaryFastConfig,
                                    fallback: Config = Pref.smartSummaryConfig,
-                                   requireLoaded: Bool = Pref.smartSummaryFastOnlyWhenLoaded,
-                                   fastTimeout: TimeInterval = 3.0,
-                                   fallbackTimeout: TimeInterval = 15) async throws -> String {
-        if let primary, primary.isConfigured, let primaryURL = endpointURL(from: primary.baseURL) {
-            let key = hostPortKey(primaryURL)
+                                   requireLoaded: Bool = Pref.smartSummaryFastOnlyWhenLoaded) async throws -> String {
+        let start = ContinuousClock.now
+        let deadline = start + polishBudget
+        if let primary, primary.isConfigured, let url = endpointURL(from: primary.baseURL) {
+            let key = hostPortKey(url)
             if !(await fastGate.isTemporarilySkipped(key: key)) {
-                let probe = await probeFastGateway(config: primary, requireLoaded: requireLoaded, timeout: 0.45)
-                switch probe {
-                case .unreachable:
-                    await fastGate.markUnreachable(key: key)
-                case .notLoaded:
-                    await fastGate.clearUnreachable(key: key)
-                case .ready:
-                    await fastGate.clearUnreachable(key: key)
-                    do {
-                        let result = try await polish(text, config: primary, timeout: fastTimeout)
-                        if !result.isEmpty { return result }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        if !fallback.isConfigured { throw error }
+                let fastDeadline = fallback.isConfigured ? start + fastBudget : deadline
+                do {
+                    return try await before(fastDeadline) {
+                        let probe = await probeFastGateway(config: primary, requireLoaded: requireLoaded)
+                        try Task.checkCancellation()
+                        if probe == .unreachable {
+                            await fastGate.markUnreachable(key: key)
+                        } else {
+                            await fastGate.clearUnreachable(key: key)
+                        }
+                        guard probe == .ready else {
+                            throw PolishError(message: String(localized: "Fast local gateway is unavailable"))
+                        }
+                        return try await polish(text, config: primary)
                     }
+                } catch {
+                    try Task.checkCancellation()
+                    if !fallback.isConfigured { throw error }
                 }
             }
         }
-        if fallback.isConfigured {
-            return try await polish(text, config: fallback, timeout: fallbackTimeout)
+        guard fallback.isConfigured else {
+            throw PolishError(message: String(localized: "Fast local gateway is unavailable"))
         }
-        throw PolishError(message: String(localized: "Fast local gateway is unavailable"))
+        return try await before(deadline) { try await polish(text, config: fallback) }
     }
 
-    /// Probe an OpenAI-compatible gateway's /models endpoint to check reachability and (when the server
-    /// reports a `loaded` boolean per model) whether the target model is already resident in memory.
+    /// Probing must positively confirm residency when requested: an unknown state could trigger a GPU model swap.
     static func probeFastGateway(config: Config, requireLoaded: Bool,
                                  timeout: TimeInterval = 0.45) async -> FastProbeResult {
         guard let url = modelsURL(from: config.baseURL) else { return .unreachable }
@@ -150,17 +210,11 @@ enum TextPolisher {
         guard requireLoaded else { return .ready }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = root["data"] as? [[String: Any]] else {
-            return .ready
+            return .notLoaded
         }
         let match = list.first { ($0["id"] as? String) == targetModel }
             ?? list.first { ($0["id"] as? String)?.caseInsensitiveCompare(targetModel) == .orderedSame }
-        guard let entry = match else {
-            return list.isEmpty ? .ready : .notLoaded
-        }
-        if let loaded = entry["loaded"] as? Bool {
-            return loaded ? .ready : .notLoaded
-        }
-        return .ready
+        return match?["loaded"] as? Bool == true ? .ready : .notLoaded
     }
 
     /// Clean up raw dictation text using a single OpenAI-compatible gateway.
@@ -174,7 +228,10 @@ enum TextPolisher {
             throw PolishError(message: String(localized: "Invalid gateway address"))
         }
         let key = "\(url.absoluteString)|\(model)"
-        let initial = await effortCache.strategy(for: key)
+        // Google's Flash-Lite rejects "none". Avoid a wasted round trip on the first dictation.
+        let flashLite = url.host == "generativelanguage.googleapis.com" && model == "gemini-3.5-flash-lite"
+        let initial = await effortCache.strategy(for: key) ?? RequestStrategy(effort: flashLite ? .minimal : .none,
+                                                                            sendTemperature: true)
 
         do {
             return try await send(text: text, url: url, apiKey: config.apiKey, model: model,
@@ -313,14 +370,13 @@ enum TextPolisher {
     private struct RequestStrategy: Equatable {
         let effort: ReasoningEffort
         let sendTemperature: Bool
-        static let `default` = RequestStrategy(effort: .none, sendTemperature: true)
     }
 
     /// Remembers per (endpoint, model) which optional parameters had to be downgraded so subsequent
     /// dictations don't pay an extra round trip.
     private actor EffortCache {
         private var map: [String: RequestStrategy] = [:]
-        func strategy(for key: String) -> RequestStrategy { map[key] ?? .default }
+        func strategy(for key: String) -> RequestStrategy? { map[key] }
         func set(_ value: RequestStrategy, for key: String) { map[key] = value }
     }
 
@@ -353,9 +409,126 @@ enum TextPolisher {
         }
     }
 
+    /// Last known remote polish status per server URL so recording/transcription can skip short takes
+    /// locally without waiting for a round trip when the remote server's threshold is already known.
+    private actor RemoteStatusCache {
+        private var entries: [String: (status: RemoteStatus, updatedAt: Date)] = [:]
+        func status(for server: String) -> RemoteStatus? { entries[server]?.status }
+        func isStale(for server: String, minInterval: TimeInterval) -> Bool {
+            guard let prev = entries[server]?.updatedAt else { return true }
+            return Date().timeIntervalSince(prev) >= minInterval
+        }
+        func set(_ status: RemoteStatus, for server: String) {
+            entries[server] = (status, Date())
+        }
+        func clear(for server: String) {
+            entries.removeValue(forKey: server)
+        }
+    }
+
     private static let effortCache = EffortCache()
     private static let prewarmGate = PrewarmGate()
     private static let fastGate = FastGatewayGate()
+    private static let remoteStatusCache = RemoteStatusCache()
+
+    static func cachedRemoteStatus(for server: String) async -> RemoteStatus? {
+        await remoteStatusCache.status(for: normalizeServerBase(server))
+    }
+
+    /// Refresh cached remote polish status in the background when stale (e.g. on recording start)
+    static func refreshRemoteStatusIfStale(server: String, token: String, minInterval: TimeInterval = 30) {
+        let base = normalizeServerBase(server)
+        guard !base.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            guard await remoteStatusCache.isStale(for: base, minInterval: minInterval) else { return }
+            _ = await fetchRemoteStatus(server: base, token: token, timeout: 2)
+        }
+    }
+
+    /// Query GET /v1/polish/status on a remote Sottovoce server
+    static func fetchRemoteStatus(server: String, token: String, timeout: TimeInterval = 3) async -> RemoteStatusResult {
+        let base = normalizeServerBase(server)
+        guard let url = URL(string: base + "/v1/polish/status") else { return .unreachable }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, resp) = try? await session(for: url).data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode else {
+            return .unreachable
+        }
+        switch code {
+        case 200:
+            guard let status = try? JSONDecoder().decode(RemoteStatus.self, from: data) else { return .unreachable }
+            await remoteStatusCache.set(status, for: base)
+            return .ready(status)
+        case 401, 403:
+            return .unauthorized
+        case 404, 405:
+            await remoteStatusCache.clear(for: base)
+            return .unsupported
+        default:
+            return .unreachable
+        }
+    }
+
+    /// Delegate text polishing to a remote Sottovoce server's POST /v1/polish endpoint
+    static func polishRemote(_ text: String, duration: Double? = nil, force: Bool = false,
+                             server: String, token: String,
+                             timeout: TimeInterval = 18) async throws -> RemotePolishOutput {
+        let deadline = ContinuousClock.now + (force ? .seconds(timeout) : polishBudget)
+        let base = normalizeServerBase(server)
+        guard let url = URL(string: base + "/v1/polish") else {
+            throw PolishError(message: String(localized: "Invalid server address"))
+        }
+        var payload: [String: Any] = ["text": text, "force": force]
+        if let duration { payload["duration"] = duration }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = body
+
+        let (data, resp): (Data, URLResponse)
+        do {
+            (data, resp) = try await before(deadline) { [req] in
+                try await session(for: url).data(for: req)
+            }
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw PolishError(message: String(localized: "Can't reach the remote polish service"))
+        }
+
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            if code == 401 || code == 403 {
+                throw PolishError(message: String(localized: "Invalid token"))
+            }
+            if code == 404 || code == 405 {
+                throw PolishError(message: String(localized: "Remote server does not support polishing yet"))
+            }
+            if let detail = extractErrorMessage(from: data) {
+                throw PolishError(message: detail)
+            }
+            throw PolishError(message: String(localized: "Remote polish service returned \(code)"))
+        }
+        guard let output = try? JSONDecoder().decode(RemotePolishOutput.self, from: data) else {
+            throw PolishError(message: String(localized: "Unexpected response from summary gateway"))
+        }
+        return output
+    }
+
+    private static func normalizeServerBase(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
 
     /// Avoid writing dictation text or auth headers to disk caches
     private static let session: URLSession = {
@@ -385,6 +558,7 @@ enum TextPolisher {
     private static func send(text: String, url: URL, apiKey: String, model: String,
                              prompt: String, strategy: RequestStrategy,
                              timeout: TimeInterval) async throws -> String {
+        try Task.checkCancellation()
         let escaped = escapeEnvelopeTags(text)
         var payload: [String: Any] = [
             "model": model,
@@ -433,10 +607,10 @@ enum TextPolisher {
                                  publicError: PolishError(message: message))
         }
 
-        guard let content = extractContent(from: data) else {
+        guard let content = extractContent(from: data).map(cleanOutput), !content.isEmpty else {
             throw PolishError(message: String(localized: "Unexpected response from summary gateway"))
         }
-        return cleanOutput(content)
+        return content
     }
 
     private static func extractContent(from data: Data) -> String? {

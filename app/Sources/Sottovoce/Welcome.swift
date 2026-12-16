@@ -255,7 +255,7 @@ private struct WelcomeView: View {
     private var modelDone: Bool {
         switch server.state {
         case .running, .external: return true
-        case .off: return remote == .ok
+        case .off: return remote?.canTranscribe == true
         default: return false
         }
     }

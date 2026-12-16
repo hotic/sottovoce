@@ -71,6 +71,20 @@ enum ConnectionMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Where smart summary runs: locally on this Mac or delegated to the remote Sottovoce server.
+enum PolishMode: String, CaseIterable, Identifiable {
+    case local, remote
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .local: return String(localized: "This Mac")
+        case .remote: return String(localized: "Remote")
+        }
+    }
+}
+
 /// UserDefaults key names and defaults live here; the settings window reads and writes the same keys via @AppStorage.
 enum Pref {
     static let triggerKey = "triggerKey"
@@ -87,6 +101,7 @@ enum Pref {
     static let shareServer = "shareServer"
     static let shareToken = "shareToken"
     static let smartSummaryEnabled = "smartSummaryEnabled"
+    static let smartSummaryMode = "smartSummaryMode"
     static let smartSummaryURL = "smartSummaryURL"
     static let smartSummaryAPIKey = "smartSummaryAPIKey"
     static let smartSummaryModel = "smartSummaryModel"
@@ -95,6 +110,8 @@ enum Pref {
     static let smartSummaryFastAPIKey = "smartSummaryFastAPIKey"
     static let smartSummaryFastModel = "smartSummaryFastModel"
     static let smartSummaryFastRequireLoaded = "smartSummaryFastRequireLoaded"
+    /// Minimum audio duration in whole seconds before smart summary triggers automatically (0 = always)
+    static let smartSummaryMinSeconds = "smartSummaryMinSeconds"
     /// Set once the welcome window's last step is done
     static let onboarded = "onboarded"
     /// The user chose a model and started the first download; until then nothing is downloaded on its own
@@ -131,6 +148,7 @@ enum Pref {
             shareServer: false,
             shareToken: "",
             smartSummaryEnabled: false,
+            smartSummaryMode: PolishMode.local.rawValue,
             smartSummaryURL: "",
             smartSummaryAPIKey: "",
             smartSummaryModel: "",
@@ -139,6 +157,7 @@ enum Pref {
             smartSummaryFastAPIKey: "",
             smartSummaryFastModel: "",
             smartSummaryFastRequireLoaded: true,
+            smartSummaryMinSeconds: 5,
             serverPort: defaultPort,
             onboarded: false,
             downloadApproved: false,
@@ -159,6 +178,10 @@ enum Pref {
 
     static var speechModel: SpeechModel {
         SpeechModel(rawValue: UserDefaults.standard.string(forKey: model) ?? "") ?? .accurate
+    }
+
+    static var polishMode: PolishMode {
+        PolishMode(rawValue: UserDefaults.standard.string(forKey: smartSummaryMode) ?? "") ?? .local
     }
 
     /// Token other devices use to reach this Mac's server when sharing is on; created on first use
@@ -183,12 +206,23 @@ enum Pref {
         return UserDefaults.standard.string(forKey: remoteToken)?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
-    /// Smart summary runs when enabled and either the main gateway or the fast local gateway has both URL
-    /// and model filled in; the API key may be empty for local OpenAI-compatible gateways
-    static var smartSummaryActive: Bool {
+    /// Whether local smart summary is enabled and at least one local gateway (main or fast) is configured
+    static var smartSummaryLocalActive: Bool {
         let d = UserDefaults.standard
-        guard d.bool(forKey: smartSummaryEnabled) else { return false }
+        guard d.bool(forKey: smartSummaryEnabled), polishMode == .local else { return false }
         return smartSummaryConfig.isConfigured || (smartSummaryFastConfig?.isConfigured == true)
+    }
+
+    /// Whether remote smart summary is enabled and delegated to the remote Sottovoce server
+    static var smartSummaryRemoteActive: Bool {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: smartSummaryEnabled), polishMode == .remote else { return false }
+        return connectionMode == .remote && !server.isEmpty
+    }
+
+    /// True whenever smart summary is active in either local or remote mode
+    static var smartSummaryActive: Bool {
+        smartSummaryLocalActive || smartSummaryRemoteActive
     }
 
     static var smartSummaryConfig: TextPolisher.Config {
@@ -219,5 +253,68 @@ enum Pref {
 
     static var smartSummaryFastOnlyWhenLoaded: Bool {
         UserDefaults.standard.bool(forKey: smartSummaryFastRequireLoaded)
+    }
+
+    /// Minimum recording length (seconds) to trigger smart summary automatically; 0 means always summarize
+    static var smartSummaryMinimumSeconds: Int {
+        max(0, min(30, UserDefaults.standard.integer(forKey: smartSummaryMinSeconds)))
+    }
+
+    /// Whether a recording of `durationSeconds` should be sent through local smart summary
+    static func shouldPolishLocally(durationSeconds: Double) -> Bool {
+        guard smartSummaryLocalActive else { return false }
+        let threshold = smartSummaryMinimumSeconds
+        return threshold == 0 || durationSeconds >= Double(threshold)
+    }
+
+    /// Mirror this Mac's local polish settings into ~/.config/sottovoce/polish.json (mode 0600)
+    /// so the local Sottovoce server can serve /v1/polish to remote clients with identical settings.
+    static func syncPolishConfigToDisk() {
+        guard connectionMode == .local, polishMode == .local else { return }
+        let d = UserDefaults.standard
+        let customRaw = d.string(forKey: smartSummaryPrompt)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isCustom = !customRaw.isEmpty && customRaw != TextPolisher.defaultPrompt
+        struct FilePayload: Encodable {
+            let enabled: Bool
+            let min_seconds: Int
+            let url: String
+            let api_key: String
+            let model: String
+            let prompt: String
+            let custom_prompt: Bool
+            let fast_url: String
+            let fast_api_key: String
+            let fast_model: String
+            let fast_require_loaded: Bool
+        }
+        let payload = FilePayload(
+            enabled: d.bool(forKey: smartSummaryEnabled),
+            min_seconds: smartSummaryMinimumSeconds,
+            url: d.string(forKey: smartSummaryURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            api_key: d.string(forKey: smartSummaryAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            model: d.string(forKey: smartSummaryModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            prompt: isCustom ? customRaw : TextPolisher.defaultPrompt,
+            custom_prompt: isCustom,
+            fast_url: d.string(forKey: smartSummaryFastURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            fast_api_key: d.string(forKey: smartSummaryFastAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            fast_model: d.string(forKey: smartSummaryFastModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            fast_require_loaded: d.bool(forKey: smartSummaryFastRequireLoaded)
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(payload) else { return }
+
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/sottovoce", isDirectory: true)
+        let target = dir.appendingPathComponent("polish.json")
+        let tmp = dir.appendingPathComponent(".polish.json.tmp.\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: tmp, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
     }
 }

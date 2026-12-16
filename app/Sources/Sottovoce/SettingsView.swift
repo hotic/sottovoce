@@ -29,6 +29,7 @@ struct SettingsView: View {
     @AppStorage(Pref.shareToken) private var shareToken = ""
     @AppStorage(Pref.serverPort) private var serverPort = Pref.defaultPort
     @AppStorage(Pref.smartSummaryEnabled) private var smartSummaryEnabled = false
+    @AppStorage(Pref.smartSummaryMode) private var smartSummaryMode = PolishMode.local.rawValue
     @AppStorage(Pref.smartSummaryURL) private var smartSummaryURL = ""
     @AppStorage(Pref.smartSummaryAPIKey) private var smartSummaryAPIKey = ""
     @AppStorage(Pref.smartSummaryModel) private var smartSummaryModel = ""
@@ -37,6 +38,7 @@ struct SettingsView: View {
     @AppStorage(Pref.smartSummaryFastAPIKey) private var smartSummaryFastAPIKey = ""
     @AppStorage(Pref.smartSummaryFastModel) private var smartSummaryFastModel = ""
     @AppStorage(Pref.smartSummaryFastRequireLoaded) private var smartSummaryFastRequireLoaded = true
+    @AppStorage(Pref.smartSummaryMinSeconds) private var smartSummaryMinSeconds = 5
 
     @State private var devices: [AudioInputDevice] = []
     @State private var accessibility = AXIsProcessTrusted()
@@ -52,6 +54,9 @@ struct SettingsView: View {
     @State private var polishTestTask: Task<Void, Never>?
     @State private var fastTest: PolishTestState = .idle
     @State private var fastTestTask: Task<Void, Never>?
+    @State private var remotePolish: TextPolisher.RemoteStatusResult?
+    @State private var remoteTest: PolishTestState = .idle
+    @State private var remoteTestTask: Task<Void, Never>?
 
     private let poll = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -88,6 +93,12 @@ struct SettingsView: View {
         .onDisappear {
             polishTestTask?.cancel()
             fastTestTask?.cancel()
+            remoteTestTask?.cancel()
+        }
+        .onChange(of: tab) { _, next in
+            if next == .polish && smartSummaryMode == PolishMode.remote.rawValue {
+                Task { await refreshRemotePolish() }
+            }
         }
         .onReceive(poll) { _ in Task { await refresh() } }
     }
@@ -106,7 +117,7 @@ struct SettingsView: View {
                     open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
                 }
             }
-            status(String(localized: "Transcription service"), ok: service == .ok, hint: serviceHint, action: nil)
+            status(String(localized: "Transcription service"), ok: service?.canTranscribe == true, hint: serviceHint, action: nil)
         }
 
         Section {
@@ -169,17 +180,27 @@ struct SettingsView: View {
         Section {
             Toggle(isOn: $livePreview) {
                 Text("Live preview")
-                Text("Shows words in the text field while you speak").lineLimit(1)
+                if livePreview && service == .ready(hasPreview: false) {
+                    Text("Server has no preview model. Text appears on release.")
+                } else {
+                    Text("Shows a draft in supported text fields while speaking")
+                }
             }
             Picker(selection: $punctuation) {
                 ForEach(PunctuationMode.allCases) { Text($0.title).tag($0.rawValue) }
             } label: {
                 Text("Punctuation")
                 if smartSummaryEnabled {
-                    Text("Handled by Smart Summary while enabled").lineLimit(1)
+                    if smartSummaryMode == PolishMode.remote.rawValue {
+                        Text("Used when remote summary skips or falls back").lineLimit(1)
+                    } else if smartSummaryMinSeconds > 0 {
+                        Text("Used for recordings under \(smartSummaryMinSeconds) s").lineLimit(1)
+                    } else {
+                        Text("Handled by Smart Summary while enabled").lineLimit(1)
+                    }
                 }
             }
-            .disabled(smartSummaryEnabled)
+            .disabled(smartSummaryEnabled && smartSummaryMode == PolishMode.local.rawValue && smartSummaryMinSeconds == 0)
             Toggle(isOn: $copyToClipboard) {
                 Text("Keep result on clipboard")
                 Text("In case pasting fails or you cancel").lineLimit(1)
@@ -193,67 +214,125 @@ struct SettingsView: View {
                 Text("Smart summary")
                 Text("Clean up filler words, self-corrections, and formatting").lineLimit(1)
             }
-        }
+            .onChange(of: smartSummaryEnabled) { Pref.syncPolishConfigToDisk() }
 
-        Section {
-            TextField("Gateway URL", text: $smartSummaryURL, prompt: Text(verbatim: "https://api.openai.com/v1"))
-                .onChange(of: smartSummaryURL) { resetPolishTestIfNeeded() }
-            SecureField("API Key", text: $smartSummaryAPIKey, prompt: Text(verbatim: "sk-…"))
-                .onChange(of: smartSummaryAPIKey) { resetPolishTestIfNeeded() }
-            TextField("Model", text: $smartSummaryModel, prompt: Text(verbatim: "gpt-4.1-mini"))
-                .onChange(of: smartSummaryModel) { resetPolishTestIfNeeded() }
-            polishTestRow
-        } footer: {
-            footnote(String(localized: "OpenAI-compatible /chat/completions, non-thinking by default. Falls back to raw text on error."))
-        }
+            Picker("Processing", selection: $smartSummaryMode) {
+                ForEach(PolishMode.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: smartSummaryMode) { _, mode in
+                Pref.syncPolishConfigToDisk()
+                resetRemoteTestIfNeeded()
+                if mode == PolishMode.remote.rawValue {
+                    Task { await refreshRemotePolish() }
+                }
+            }
 
-        Section {
-            DisclosureGroup(isExpanded: $showFastGateway) {
-                TextField("Gateway URL", text: $smartSummaryFastURL, prompt: Text(verbatim: "http://gpu-host:30000/v1"))
-                    .onChange(of: smartSummaryFastURL) { resetFastTestIfNeeded() }
-                SecureField("API Key", text: $smartSummaryFastAPIKey, prompt: Text("Optional"))
-                    .onChange(of: smartSummaryFastAPIKey) { resetFastTestIfNeeded() }
-                TextField("Model", text: $smartSummaryFastModel, prompt: Text(verbatim: "Qwen4-35B-A3B"))
-                    .onChange(of: smartSummaryFastModel) { resetFastTestIfNeeded() }
-                Toggle(isOn: $smartSummaryFastRequireLoaded) {
-                    Text("Only when model is already loaded")
-                    Text("Skip if the model isn't in memory, so it won't hijack the GPU").lineLimit(1)
-                }
-                .onChange(of: smartSummaryFastRequireLoaded) { resetFastTestIfNeeded() }
-                fastPolishTestRow
-            } label: {
-                HStack {
-                    Text("Fast local gateway")
-                    Spacer()
-                    Text(fastGatewaySummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        showFastGateway.toggle()
+            if smartSummaryMode == PolishMode.local.rawValue {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Minimum duration")
+                        Text(smartSummaryMinSeconds > 0
+                             ? String(localized: "Shorter recordings skip summary for faster output")
+                             : String(localized: "Summarize every recording regardless of length"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
+                    Spacer(minLength: 8)
+                    Text(smartSummaryMinSeconds > 0
+                         ? String(localized: "\(smartSummaryMinSeconds) s")
+                         : String(localized: "Always"))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(smartSummaryEnabled ? .primary : .secondary)
+                    Stepper("", value: $smartSummaryMinSeconds, in: 0...30)
+                        .labelsHidden()
+                        .onChange(of: smartSummaryMinSeconds) { Pref.syncPolishConfigToDisk() }
                 }
-            }
-        } footer: {
-            if showFastGateway {
-                footnote(String(localized: "Tried first over LAN; automatically falls back to the main gateway if unreachable or unloaded."))
+                .disabled(!smartSummaryEnabled)
             }
         }
 
-        Section {
-            DisclosureGroup(isExpanded: $showPromptEditor) {
-                VStack(alignment: .leading, spacing: 8) {
+        if smartSummaryMode == PolishMode.remote.rawValue {
+            remotePolishSection
+        } else {
+            Section {
+                TextField("Gateway URL", text: $smartSummaryURL, prompt: Text(verbatim: "https://api.openai.com/v1"))
+                    .onChange(of: smartSummaryURL) {
+                        resetPolishTestIfNeeded()
+                        Pref.syncPolishConfigToDisk()
+                    }
+                SecureField("API Key", text: $smartSummaryAPIKey, prompt: Text(verbatim: "sk-…"))
+                    .onChange(of: smartSummaryAPIKey) {
+                        resetPolishTestIfNeeded()
+                        Pref.syncPolishConfigToDisk()
+                    }
+                TextField("Model", text: $smartSummaryModel, prompt: Text(verbatim: "gpt-4.1-mini"))
+                    .onChange(of: smartSummaryModel) {
+                        resetPolishTestIfNeeded()
+                        Pref.syncPolishConfigToDisk()
+                    }
+                polishTestRow
+            } footer: {
+                footnote(String(localized: "OpenAI-compatible /chat/completions, non-thinking by default. Falls back to raw text on error."))
+            }
+
+            Section {
+                collapsibleSectionHeader("Fast local gateway",
+                                         summary: fastGatewaySummary,
+                                         badge: isFastGatewayConfigured,
+                                         isExpanded: $showFastGateway)
+                if showFastGateway {
+                    TextField("Gateway URL", text: $smartSummaryFastURL, prompt: Text(verbatim: "http://gpu-host:30000/v1"))
+                        .onChange(of: smartSummaryFastURL) {
+                            resetFastTestIfNeeded()
+                            Pref.syncPolishConfigToDisk()
+                        }
+                    SecureField("API Key", text: $smartSummaryFastAPIKey, prompt: Text("Optional"))
+                        .onChange(of: smartSummaryFastAPIKey) {
+                            resetFastTestIfNeeded()
+                            Pref.syncPolishConfigToDisk()
+                        }
+                    TextField("Model", text: $smartSummaryFastModel, prompt: Text(verbatim: "Qwen4-35B-A3B"))
+                        .onChange(of: smartSummaryFastModel) {
+                            resetFastTestIfNeeded()
+                            Pref.syncPolishConfigToDisk()
+                        }
+                    Toggle(isOn: $smartSummaryFastRequireLoaded) {
+                        Text("Only when model is already loaded")
+                        Text("Skip if the model isn't in memory, so it won't hijack the GPU").lineLimit(1)
+                    }
+                    .onChange(of: smartSummaryFastRequireLoaded) {
+                        resetFastTestIfNeeded()
+                        Pref.syncPolishConfigToDisk()
+                    }
+                    fastPolishTestRow
+                }
+            } footer: {
+                if showFastGateway {
+                    footnote(String(localized: "Tried first over LAN; automatically falls back to the main gateway if unreachable or unloaded."))
+                }
+            }
+
+            Section {
+                collapsibleSectionHeader("System prompt",
+                                         summary: isDefaultPrompt ? String(localized: "Default") : String(localized: "Custom"),
+                                         badge: !isDefaultPrompt,
+                                         isExpanded: $showPromptEditor)
+                if showPromptEditor {
                     TextEditor(text: $promptDraft)
-                        .font(.system(.callout))
+                        .font(.system(size: 12))
+                        .lineSpacing(3.5)
                         .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .frame(height: 150)
-                        .background(Color(nsColor: .textBackgroundColor).opacity(0.6),
-                                    in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                        .padding(.leading, 6)
+                        .padding(.trailing, 2)
+                        .padding(.vertical, 6)
+                        .frame(height: 204)
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.45),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5))
+                        .padding(.vertical, 2)
                         .onChange(of: promptDraft) { _, value in
                             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                             if trimmed.isEmpty || trimmed == TextPolisher.defaultPrompt {
@@ -261,38 +340,197 @@ struct SettingsView: View {
                             } else {
                                 smartSummaryPrompt = value
                             }
+                            Pref.syncPolishConfigToDisk()
                         }
-                    HStack {
-                        Text("Concise prompt optimized for fast models")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isDefaultPrompt
+                                 ? String(localized: "Using default prompt")
+                                 : String(localized: "Using custom prompt"))
+                            Text("Concise prompt optimized for fast models")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                         Spacer()
                         Button("Reset to Default") {
                             smartSummaryPrompt = ""
                             promptDraft = TextPolisher.defaultPrompt
+                            Pref.syncPolishConfigToDisk()
                         }
-                        .controlSize(.small)
                         .disabled(isDefaultPrompt)
-                    }
-                }
-                .padding(.top, 4)
-            } label: {
-                HStack {
-                    Text("System prompt")
-                    Spacer()
-                    Text(isDefaultPrompt ? String(localized: "Default") : String(localized: "Custom"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        showPromptEditor.toggle()
                     }
                 }
             }
         }
+    }
+
+    /// Read-only status card shown when polishing is delegated to the remote Sottovoce server.
+    @ViewBuilder private var remotePolishSection: some View {
+        if connection != ConnectionMode.remote.rawValue || Pref.server.isEmpty {
+            Section {
+                status(String(localized: "No remote server connected"), ok: false,
+                       hint: String(localized: "Switch Connection to Remote in Settings › Server to delegate summary"),
+                       button: "Open Server") {
+                    tab = .service
+                }
+            } footer: {
+                footnote(String(localized: "Reuses the server address and token configured in Settings › Server"))
+            }
+        } else {
+            Section {
+                remotePolishStatusRow
+                if case .ready(let info) = remotePolish {
+                    LabeledContent("Model") {
+                        Text(info.model.isEmpty ? String(localized: "Off") : info.model)
+                            .foregroundStyle(info.model.isEmpty ? .secondary : .primary)
+                            .lineLimit(1)
+                    }
+                    if !info.fastModel.isEmpty {
+                        LabeledContent("Fast local gateway") {
+                            Text(info.fastModel)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        }
+                    }
+                    LabeledContent("Minimum duration") {
+                        Text(info.minSeconds > 0
+                             ? String(localized: "\(info.minSeconds) s")
+                             : String(localized: "Always"))
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("System prompt") {
+                        Text(info.customPrompt ? String(localized: "Custom") : String(localized: "Default"))
+                            .foregroundStyle(.secondary)
+                    }
+                    if info.configured {
+                        remotePolishTestRow
+                    }
+                }
+            } footer: {
+                footnote(String(localized: "Managed by the remote server; turning off Smart Summary here skips polishing on this Mac."))
+            }
+        }
+    }
+
+    @ViewBuilder private var remotePolishStatusRow: some View {
+        switch remotePolish {
+        case nil:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Checking remote summary…")
+                    Text(verbatim: Pref.server).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        case .ready(let info) where info.enabled && info.configured:
+            status(String(localized: "Managed by remote server"), ok: true, hint: Pref.server, action: nil)
+        case .ready(let info) where !info.enabled:
+            HStack(spacing: 10) {
+                Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Disabled on remote server")
+                    Text(verbatim: Pref.server).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        case .ready:
+            status(String(localized: "Not configured on remote server"), ok: false, hint: Pref.server, action: nil)
+        case .unsupported:
+            status(String(localized: "Remote server does not support polishing"), ok: false,
+                   hint: String(localized: "Update Sottovoce on the remote Mac to enable remote summary"),
+                   action: nil)
+        case .unauthorized:
+            status(String(localized: "Invalid token"), ok: false, hint: Pref.server, action: nil)
+        case .unreachable:
+            status(String(localized: "Can't reach the remote polish service"), ok: false, hint: Pref.server, action: nil)
+        }
+    }
+
+    @ViewBuilder private var remotePolishTestRow: some View {
+        HStack(spacing: 10) {
+            switch remoteTest {
+            case .idle:
+                VStack(alignment: .leading) {
+                    Text("Connection test")
+                    Text("Test polishing through the remote server")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .testing:
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading) {
+                    Text("Testing remote summary…")
+                    Text(verbatim: Pref.server).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .ok(let ms, let via, let sample):
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                VStack(alignment: .leading) {
+                    if let via {
+                        Text("Connected (\(ms) ms · \(via))")
+                    } else {
+                        Text("Connected (\(ms) ms)")
+                    }
+                    Text(verbatim: sample).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(sample)
+                }
+            case .standby(let hint):
+                Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary)
+                VStack(alignment: .leading) {
+                    Text("Model not currently loaded")
+                    Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            case .failed(let message):
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading) {
+                    Text("Test failed")
+                    Text(verbatim: message).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(message)
+                }
+            }
+            Spacer()
+            Button("Test") { runRemotePolishTest() }
+                .disabled(remoteTest == .testing)
+        }
+    }
+
+    /// Standard grouped-form header row for expandable sections; placing child rows as direct Section
+    /// siblings instead of inside a DisclosureGroup keeps native row dividers, spacing, and alignment.
+    private func collapsibleSectionHeader(_ title: LocalizedStringKey, summary: String,
+                                          badge: Bool, isExpanded: Binding<Bool>) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                isExpanded.wrappedValue.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if badge {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                } else {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                    .frame(width: 12)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var isDefaultPrompt: Bool {
@@ -300,10 +538,16 @@ struct SettingsView: View {
         return trimmed.isEmpty || trimmed == TextPolisher.defaultPrompt
     }
 
-    private var fastGatewaySummary: String {
+    private var isFastGatewayConfigured: Bool {
         let url = smartSummaryFastURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = smartSummaryFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (!url.isEmpty && !model.isEmpty) ? model : String(localized: "Off")
+        return !url.isEmpty && !model.isEmpty
+    }
+
+    private var fastGatewaySummary: String {
+        isFastGatewayConfigured
+            ? smartSummaryFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            : String(localized: "Off")
     }
 
     @ViewBuilder private var polishTestRow: some View {
@@ -330,7 +574,7 @@ struct SettingsView: View {
                     Text("Testing gateway…")
                     Text(verbatim: smartSummaryModel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-            case .ok(let ms, let sample):
+            case .ok(let ms, _, let sample):
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 VStack(alignment: .leading) {
                     Text("Connected (\(ms) ms)")
@@ -372,7 +616,7 @@ struct SettingsView: View {
                     Text("Testing gateway…")
                     Text(verbatim: smartSummaryFastModel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-            case .ok(let ms, let sample):
+            case .ok(let ms, _, let sample):
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 VStack(alignment: .leading) {
                     Text("Connected (\(ms) ms)")
@@ -413,6 +657,13 @@ struct SettingsView: View {
         }
     }
 
+    private func resetRemoteTestIfNeeded() {
+        if remoteTest != .idle {
+            remoteTestTask?.cancel()
+            remoteTest = .idle
+        }
+    }
+
     private func runPolishTest() {
         polishTestTask?.cancel()
         let config = Pref.smartSummaryConfig
@@ -423,7 +674,7 @@ struct SettingsView: View {
                 let result = try await TextPolisher.polish(TextPolisher.testSample, config: config)
                 guard !Task.isCancelled else { return }
                 let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
-                polishTest = .ok(ms: ms, sample: result.isEmpty ? String(localized: "(empty output)") : result)
+                polishTest = .ok(ms: ms, via: nil, sample: result.isEmpty ? String(localized: "(empty output)") : result)
             } catch is CancellationError {
                 return
             } catch {
@@ -456,7 +707,7 @@ struct SettingsView: View {
                 let result = try await TextPolisher.polish(TextPolisher.testSample, config: config, timeout: 5)
                 guard !Task.isCancelled else { return }
                 let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
-                fastTest = .ok(ms: ms, sample: result.isEmpty ? String(localized: "(empty output)") : result)
+                fastTest = .ok(ms: ms, via: nil, sample: result.isEmpty ? String(localized: "(empty output)") : result)
             } catch is CancellationError {
                 return
             } catch {
@@ -464,6 +715,43 @@ struct SettingsView: View {
                 fastTest = .failed(error.localizedDescription)
             }
         }
+    }
+
+    private func runRemotePolishTest() {
+        remoteTestTask?.cancel()
+        let server = Pref.server, token = Pref.token
+        guard !server.isEmpty else { return }
+        remoteTest = .testing
+        remoteTestTask = Task {
+            let started = Date()
+            do {
+                let output = try await TextPolisher.polishRemote(TextPolisher.testSample, force: true,
+                                                                 server: server, token: token)
+                guard !Task.isCancelled else { return }
+                let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+                let viaLabel: String? = switch output.via {
+                case "fast": String(localized: "Fast local gateway")
+                case "main": String(localized: "Main gateway")
+                default: nil
+                }
+                remoteTest = .ok(ms: ms, via: viaLabel,
+                                 sample: output.text.isEmpty ? String(localized: "(empty output)") : output.text)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                remoteTest = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func refreshRemotePolish() async {
+        guard connection == ConnectionMode.remote.rawValue, !Pref.server.isEmpty else {
+            remotePolish = nil
+            return
+        }
+        let next = await TextPolisher.fetchRemoteStatus(server: Pref.server, token: Pref.token)
+        if next != remotePolish { remotePolish = next }
     }
 
     @ViewBuilder private var servicePage: some View {
@@ -474,14 +762,27 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             if connection == ConnectionMode.remote.rawValue {
                 TextField("Address", text: $remoteURL, prompt: Text("http://mac-mini:8008"))
+                    .onChange(of: remoteURL) {
+                        remotePolish = nil
+                        resetRemoteTestIfNeeded()
+                    }
                 SecureField("Token", text: $remoteToken, prompt: Text("SOTTOVOCE_TOKEN of the server"))
+                    .onChange(of: remoteToken) {
+                        remotePolish = nil
+                        resetRemoteTestIfNeeded()
+                    }
             }
         } footer: {
             footnote(connection == ConnectionMode.remote.rawValue
                      ? String(localized: "Use the server's LAN or Tailscale IP address")
                      : String(localized: "Runs inside Sottovoce; models are kept in ~/.cache/huggingface"))
         }
-        .onChange(of: connection) { Task { await refresh() } }
+        .onChange(of: connection) {
+            Pref.syncPolishConfigToDisk()
+            remotePolish = nil
+            resetRemoteTestIfNeeded()
+            Task { await refresh() }
+        }
 
         if connection == ConnectionMode.local.rawValue {
             Section {
@@ -680,14 +981,17 @@ struct SettingsView: View {
         await server.refresh()
         let nextService = Pref.server.isEmpty ? .unreachable : await Transcriber.check(server: Pref.server, token: Pref.token)
         if nextService != service { service = nextService }
+        if tab == .polish && smartSummaryMode == PolishMode.remote.rawValue {
+            await refreshRemotePolish()
+        }
     }
 
     private var serviceHint: String {
         switch service {
         case nil: return String(localized: "Checking…")
-        case .ok where Pref.connectionMode == .local:
+        case .ready where Pref.connectionMode == .local:
             return server.state == .external ? String(localized: "Using the server already running on this Mac") : Pref.server
-        case .ok: return Pref.server
+        case .ready: return Pref.server
         case _ where Pref.connectionMode == .local:
             return localProblem
         case .unauthorized: return String(localized: "Invalid token: \(Pref.server)")
@@ -734,7 +1038,7 @@ struct SettingsView: View {
 private enum PolishTestState: Equatable {
     case idle
     case testing
-    case ok(ms: Int, sample: String)
+    case ok(ms: Int, via: String?, sample: String)
     case standby(String)
     case failed(String)
 }

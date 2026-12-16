@@ -31,6 +31,9 @@
 "Summary gateway returned %lld" = "智能总结网关返回 %lld";
 "Unexpected response from summary gateway" = "智能总结网关返回格式异常";
 "Fast local gateway is unavailable" = "本地优先网关不可用";
+"Can't reach the remote polish service" = "连不上远程整理服务";
+"Remote server does not support polishing yet" = "远程服务端暂不支持整理";
+"Remote polish service returned %lld" = "远程整理服务返回 %lld";
 
 /* Settings tabs */
 "General" = "通用";
@@ -71,25 +74,36 @@
 "Keep microphone on" = "麦克风常开";
 "Catches the first word; the mic indicator stays on" = "不漏开头，但麦克风指示灯会一直亮";
 "Live preview" = "实时预览";
-"Shows words in the text field while you speak" = "说话时文字就出现在输入框里";
+"Shows a draft in supported text fields while speaking" = "说话时在支持的输入框里显示草稿";
+"Server has no preview model. Text appears on release." = "服务未加载预览模型，结束录音后才会出字";
 "Punctuation" = "标点设置";
 "Smart punctuation" = "智能标点";
 "Add full punctuation" = "添加完整标点";
 "Drop trailing punctuation" = "省略句末标点";
 "Spaces instead of punctuation" = "空格代替标点";
 "Handled by Smart Summary while enabled" = "开启智能总结时由模型负责";
+"Used for recordings under %lld s" = "短于 %lld 秒的录音使用此规则";
+"Used when remote summary skips or falls back" = "远程跳过整理或回退时使用此规则";
 "Keep result on clipboard" = "识别结果留在剪贴板";
 "In case pasting fails or you cancel" = "插入失败或取消时还能再粘贴";
 
 /* Polish page */
 "Smart summary" = "智能总结";
 "Clean up filler words, self-corrections, and formatting" = "用快速模型去口语、纠错并自动整理排版";
+"Processing" = "整理方式";
+"Minimum duration" = "最短整理时长";
+"Shorter recordings skip summary for faster output" = "短于此秒数时跳过整理，直接输出更快";
+"Summarize every recording regardless of length" = "不限时长，每次听写都会整理";
+"%lld s" = "%lld 秒";
+"Always" = "不限";
 "Gateway URL" = "网关地址";
 "API Key" = "API Key";
 "OpenAI-compatible /chat/completions, non-thinking by default. Falls back to raw text on error." = "OpenAI 兼容协议，默认不思考；请求失败时自动回退原文";
 "System prompt" = "系统提示词";
 "Default" = "默认";
 "Custom" = "自定义";
+"Using default prompt" = "使用默认提示词";
+"Using custom prompt" = "使用自定义提示词";
 "Concise prompt optimized for fast models" = "精简提示词，专为快速模型优化";
 "Reset to Default" = "恢复默认";
 "Incomplete configuration" = "配置不完整";
@@ -98,6 +112,8 @@
 "Non-thinking mode (reasoning_effort: none)" = "默认不思考（reasoning_effort: none）";
 "Testing gateway…" = "正在测试网关…";
 "Connected (%lld ms)" = "连接正常（%lld ms）";
+"Connected (%lld ms · %@)" = "连接正常（%lld ms · %@）";
+"Main gateway" = "主网关";
 "Test failed" = "测试失败";
 "Test" = "测试";
 "(empty output)" = "（空输出）";
@@ -110,6 +126,19 @@
 "Check fast local gateway" = "测试本地优先网关";
 "Model not currently loaded" = "模型当前未加载";
 "Will fall back to the main gateway" = "将自动回退到主网关";
+"No remote server connected" = "未连接远程服务";
+"Switch Connection to Remote in Settings › Server to delegate summary" = "在「设置 › 服务」切到远程连接后即可由远程机器接管";
+"Open Server" = "前往服务";
+"Reuses the server address and token configured in Settings › Server" = "直接复用「设置 › 服务」中填写的远程地址和令牌";
+"Managed by the remote server; turning off Smart Summary here skips polishing on this Mac." = "模型、最短时长与提示词均由远程机器统一管理；本机关闭开关时会跳过整理";
+"Checking remote summary…" = "正在读取远程整理配置…";
+"Managed by remote server" = "已由远程机器接管";
+"Disabled on remote server" = "远程机器未开启智能总结";
+"Not configured on remote server" = "远程机器未配置整理模型";
+"Remote server does not support polishing" = "远程服务端不支持整理";
+"Update Sottovoce on the remote Mac to enable remote summary" = "请升级远程 Mac 上的 Sottovoce 服务端";
+"Test polishing through the remote server" = "测试通过远程服务端进行整理";
+"Testing remote summary…" = "正在测试远程整理…";
 
 /* Server page */
 "Connection" = "连接方式";

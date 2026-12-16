@@ -45,7 +45,12 @@ enum Transcriber {
     }
 
     enum Status: Equatable {
-        case ok, unauthorized, unreachable
+        case ready(hasPreview: Bool), unauthorized, unreachable
+
+        var canTranscribe: Bool {
+            if case .ready = self { return true }
+            return false
+        }
     }
 
     /// Service status for the settings window. /health needs no token, so request /v1/models to validate the token too
@@ -53,9 +58,16 @@ enum Transcriber {
         guard let url = URL(string: server.trimmingSuffix("/") + "/v1/models") else { return .unreachable }
         var req = URLRequest(url: url, timeoutInterval: 3)
         authorize(&req, token)
-        guard let (_, resp) = try? await uncached.data(for: req) else { return .unreachable }
+        guard let (data, resp) = try? await uncached.data(for: req) else { return .unreachable }
         switch (resp as? HTTPURLResponse)?.statusCode {
-        case 200: return .ok
+        case 200:
+            // An external server can accept final transcriptions without having loaded the preview model.
+            struct Models: Decodable {
+                struct Model: Decodable { let id: String }
+                let data: [Model]
+            }
+            guard let models = try? JSONDecoder().decode(Models.self, from: data) else { return .unreachable }
+            return .ready(hasPreview: models.data.contains { $0.id == "preview" })
         case 401: return .unauthorized
         default: return .unreachable
         }
