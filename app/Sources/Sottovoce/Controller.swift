@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import OSLog
 
 /// State machine for the dictation flow: key events drive recording, live preview (written straight into
 /// the text field), transcription and insertion.
@@ -60,6 +61,7 @@ final class Controller: ObservableObject {
     /// Preview only sends the most recent audio of this length, so requests don't grow during long dictation
     private let previewWindow: Double = 20
     private let previewInterval: UInt64 = 300_000_000
+    private static let previewLog = Logger(subsystem: "sh.asgard.sottovoce", category: "LivePreview")
     /// Longest wait for the user to click a text field; on timeout the text goes to the clipboard
     private let pendingTimeout: TimeInterval = 60
 
@@ -205,8 +207,12 @@ final class Controller: ObservableObject {
         waveformEnergy = 0
         speechDuration = 0
         micReady = false
-        // Hide cold TCP/TLS handshake to the polish gateway behind speech
-        if Pref.smartSummaryActive { TextPolisher.prewarm() }
+        // Hide cold TCP/TLS handshake to the polish gateway behind speech, or refresh remote polish metadata
+        if Pref.smartSummaryLocalActive {
+            TextPolisher.prewarm()
+        } else if Pref.smartSummaryRemoteActive {
+            TextPolisher.refreshRemoteStatusIfStale(server: Pref.server, token: Pref.token)
+        }
         // Show the HUD before starting the microphone, so a press gets immediate feedback
         phase = .recording(handsFree: false)
         microphoneStartTask = Task { [weak self, microphoneStartTimeout] in
@@ -230,24 +236,33 @@ final class Controller: ObservableObject {
         let server = Pref.server, token = Pref.token
         previewTask = Task { [weak self] in
             var sent = 0.0
+            var lastStatus = ""
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: self?.previewInterval ?? 300_000_000)
+                // Check for the first syllable promptly; retain normal cadence after the first upload.
+                let delay = sent == 0 ? 80_000_000 : (self?.previewInterval ?? 300_000_000)
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
                 guard let self, gen == self.generation, case .recording = self.phase else { return }
                 guard self.speechDuration >= self.speechNeeded,
                       let snap = self.recorder.snapshot(maxSeconds: self.previewWindow),
-                      snap.total >= 0.5, snap.total - sent >= 0.25 else { continue }
+                      snap.total >= 0.32, snap.total - sent >= 0.25 else { continue }
                 // Past the preview window only the tail is available, and writing it would drop earlier text;
                 // keep the existing preview and finalize on release
                 guard snap.total <= self.previewWindow else { return }
                 sent = snap.total
                 guard let text = try? await Transcriber.transcribe(wav: snap.wav, server: server, token: token,
                                                                     model: "preview", timeout: 5) else {
-                    return  // Server doesn't support preview or failed: stop previewing, finalizing is unaffected
+                    if !Task.isCancelled { Self.previewLog.notice("Draft request failed") }
+                    return  // Finalizing is unaffected
                 }
                 guard gen == self.generation, case .recording = self.phase else { return }
                 let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !Self.isNoiseHallucination(t) else { continue }
                 self.composer.update(t)
+                let status = self.composer.previewStatus
+                if status != lastStatus {
+                    Self.previewLog.notice("Draft delivery: \(status, privacy: .public)")
+                    lastStatus = status
+                }
             }
         }
     }
@@ -313,14 +328,22 @@ final class Controller: ObservableObject {
         return acc
     }
 
+    private enum PolishPlan {
+        case none
+        case local
+        case remote(server: String, token: String)
+    }
+
     private func finishRecording() {
         let gen = generation
         microphoneStartTask?.cancel()
         previewTask?.cancel()
-        // Reserve the upper half of the bar for smart summary when enabled so the handoff feels continuous
-        let ceiling = Pref.smartSummaryActive ? 0.58 : 0.92
+        // Reserve the upper half of the bar for smart summary when this take is expected to be polished
+        let estimatedSeconds = max(0, Date().timeIntervalSince(pressedAt))
+        let likelyPolish = Pref.shouldPolishLocally(durationSeconds: estimatedSeconds) || Pref.smartSummaryRemoteActive
+        let initialCeiling = likelyPolish ? 0.58 : 0.92
         // Show the progress bar between stopping and the result; recalibrate from the actual length in the stop callback
-        phase = .transcribing(ProgressState(started: Date(), expected: 0.5, from: 0, ceiling: ceiling))
+        phase = .transcribing(ProgressState(started: Date(), expected: 0.5, from: 0, ceiling: initialCeiling))
         recorder.stop { [weak self] result in
             guard let self, gen == self.generation else { return }
             guard result.totalSeconds >= 0.3 else {
@@ -337,6 +360,18 @@ final class Controller: ObservableObject {
             if useChunked, let tailWav = result.tailWav {
                 self.enqueueBackgroundSegment(tailWav, gen: gen)
             }
+            let plan: PolishPlan
+            if Pref.smartSummaryLocalActive {
+                plan = Pref.shouldPolishLocally(durationSeconds: result.totalSeconds) ? .local : .none
+            } else if Pref.smartSummaryRemoteActive {
+                plan = .remote(server: Pref.server, token: Pref.token)
+            } else {
+                plan = .none
+            }
+            let ceiling: Double = switch plan {
+            case .none: 0.92
+            case .local, .remote: 0.58
+            }
             // Calibrate progress from only the remaining tail audio when earlier segments ran in the background
             let pendingSeconds = useChunked ? max(result.tailSeconds, 0.5) : result.totalSeconds
             let expected = 0.12 + 0.055 * pendingSeconds + (Pref.connectionMode == .remote ? 0.12 : 0)
@@ -349,11 +384,13 @@ final class Controller: ObservableObject {
             }
             self.phase = .transcribing(ProgressState(started: now, expected: expected, from: currentFrom, ceiling: ceiling))
             self.transcribeTask?.cancel()
-            self.transcribeTask = Task { await self.transcribe(result, useChunked: useChunked, gen: gen) }
+            self.transcribeTask = Task {
+                await self.transcribe(result, useChunked: useChunked, plan: plan, gen: gen)
+            }
         }
     }
 
-    private func transcribe(_ result: Recorder.StopResult, useChunked: Bool, gen: Int) async {
+    private func transcribe(_ result: Recorder.StopResult, useChunked: Bool, plan: PolishPlan, gen: Int) async {
         do {
             let raw: String
             if useChunked {
@@ -383,7 +420,8 @@ final class Controller: ObservableObject {
                 return
             }
             let text: String
-            if Pref.smartSummaryActive {
+            switch plan {
+            case .local:
                 // Continue the same progress bar from the exact ASR handoff point; fall back to raw speech +
                 // local punctuation on any gateway error so dictated words are never lost
                 let now = Date()
@@ -402,7 +440,37 @@ final class Controller: ObservableObject {
                     guard gen == generation else { return }
                     text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
                 }
-            } else {
+            case .remote(let server, let token):
+                // If cached remote status already tells us polishing is off or the take is below the remote
+                // threshold, skip the /v1/polish round trip altogether
+                if let cached = await TextPolisher.cachedRemoteStatus(for: server),
+                   (!cached.enabled || !cached.configured ||
+                    (cached.minSeconds > 0 && result.totalSeconds < Double(cached.minSeconds))) {
+                    text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
+                } else {
+                    let now = Date()
+                    let handoff: Double
+                    if case .transcribing(let prev) = phase {
+                        handoff = prev.fraction(at: now)
+                    } else {
+                        handoff = 0.5
+                    }
+                    phase = .polishing(ProgressState(started: now, expected: 0.9, from: handoff, ceiling: 0.92))
+                    do {
+                        let out = try await TextPolisher.polishRemote(trimmed, duration: result.totalSeconds,
+                                                                      server: server, token: token)
+                        guard gen == generation else { return }
+                        if out.polished && !out.text.isEmpty {
+                            text = out.text
+                        } else {
+                            text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
+                        }
+                    } catch {
+                        guard gen == generation else { return }
+                        text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
+                    }
+                }
+            case .none:
                 text = Punctuation.apply(trimmed, mode: Pref.punctuationMode)
             }
             guard !text.isEmpty else {
@@ -424,9 +492,15 @@ final class Controller: ObservableObject {
     /// Insert the final text: replace the inline preview in place if there is one; paste if focus is in a text
     /// field (or can't be determined); if focus is clearly not in a text field, wait for the user to click one
     private func deliver(_ text: String, gen: Int) {
-        if composer.commit(text) {
+        switch composer.commit(text) {
+        case .inserted:
             finishWithDone()
             return
+        case .clipboard:
+            TextInserter.copy(text)
+            show(.notice(String(localized: "Copied to clipboard")), for: 2)
+            return
+        case .paste: break
         }
         if composer.focusKind() != .notEditable {
             TextInserter.insert(text)

@@ -26,6 +26,12 @@ final class InlineComposer {
     private var text = ""
     /// The control doesn't support writing or the user edited the content; stop trying
     private var broken = false
+    /// Only take ownership of the whole value in a known editor that started empty.
+    private var wholeExpected: String?
+    private var wholeWriteAt = Date.distantPast
+    private var caretTask: Task<Void, Never>?
+    /// Fixed diagnostic labels only; never include dictated text or field contents.
+    private(set) var previewStatus = "waiting"
     /// Electron processes whose accessibility tree has already been enabled
     private var enabledPids = Set<pid_t>()
 
@@ -42,31 +48,55 @@ final class InlineComposer {
     /// control and write into the new one
     func update(_ preview: String) {
         let focused = focusedElement()
+        if focused == nil { previewStatus = "no focused element" }
         if !same(focused, element) {
             discard()
-            guard let focused, classify(focused) == .editable else { return }
+            guard let focused, classify(focused) == .editable else { previewStatus = "no editable focus"; return }
             element = focused
             text = ""
             // Preview only at a plain caret whose surroundings can be read back. Writing over a selection would
             // replace it, and a cancel or an empty result couldn't bring it back; without a readable caret there is
             // no known place to write. Either way the final text is pasted instead, which replaces a selection as usual
-            guard let caret = selectedRange(focused), caret.length == 0,
-                  string(focused, at: caret.location, length: 0) != nil else { broken = true; return }
+            let host = wholeValueHost(focused)
+            if let host, let value = plainValue(focused), value.isEmpty || (host == "com.tencent.qq" && value == "\n"),
+               canSetValue(focused) {
+                // An empty web textarea needs no AX caret range to replace its whole value. QQ can expose its
+                // empty contenteditable as a selected newline; a newline in Acpira's textarea is actual content.
+                wholeExpected = value
+            } else if host == "com.tencent.qq" {
+                previewStatus = "QQ draft not safely replaceable"
+                broken = true
+                return
+            } else {
+                guard let caret = selectedRange(focused), caret.length == 0,
+                      string(focused, at: caret.location, length: 0) != nil else { previewStatus = "selection or unreadable caret"; broken = true; return }
+                start = caret.location
+            }
             broken = false
-            start = caret.location
         }
         guard let el = element, !broken, preview != text else { return }
+        if let expected = wholeExpected {
+            guard replaceWholeValue(el, expected: expected, with: preview) else { previewStatus = "whole value changed or write refused"; broken = true; return }
+            previewStatus = "whole value write accepted"
+            wholeWriteAt = Date()
+            wholeExpected = preview
+            text = preview
+            return
+        }
         if !text.isEmpty {
             // Leave it alone if the user edited the content meanwhile
-            guard string(el, at: start, length: text.utf16.count) == text else { broken = true; return }
+            guard string(el, at: start, length: text.utf16.count) == text else { previewStatus = "range changed"; broken = true; return }
             setSelectedRange(el, CFRange(location: start, length: text.utf16.count))
         }
         switch write(el, preview) {
         case .written:
+            previewStatus = "verified range write"
             text = preview
         case .refused:
+            previewStatus = "range write refused"
             broken = true
         case .altered:
+            previewStatus = "range write not echoed"
             // The control changed the text on the way in, so it can't be tracked. Take back what was just written,
             // from the write position up to the caret the control left after it, so the final paste doesn't land
             // next to a stray preview
@@ -78,29 +108,50 @@ final class InlineComposer {
         }
     }
 
-    /// Finalize: replace the preview with the final text. Returns false when there is no inline preview to replace,
-    /// and the caller inserts the text another way
-    func commit(_ final: String) -> Bool {
-        guard let el = element, !broken, !text.isEmpty else { reset(); return false }
+    enum CommitResult { case inserted, paste, clipboard }
+
+    /// Finalize a verified preview. If ownership of a whole draft is lost, leave it alone and keep the final
+    /// result on the clipboard rather than overwriting an edit or pasting a second copy next to the draft.
+    func commit(_ final: String) -> CommitResult {
+        caretTask?.cancel()
+        if let el = element, let expected = wholeExpected {
+            guard same(focusedElement(), el) else { discard(); return .paste }
+            defer { reset() }
+            if text.isEmpty && plainValue(el) == expected { return .paste }
+            return !text.isEmpty && replaceWholeValue(el, expected: expected, with: final) ? .inserted : .clipboard
+        }
+        guard let el = element, !broken, !text.isEmpty else { reset(); return .paste }
         // Focus moved elsewhere: clear the preview from the old control and let the caller insert at the new focus
-        guard same(focusedElement(), el) else { discard(); return false }
+        guard same(focusedElement(), el) else { discard(); return .paste }
         defer { reset() }
-        guard string(el, at: start, length: text.utf16.count) == text else { return false }
+        guard string(el, at: start, length: text.utf16.count) == text else { return .paste }
         setSelectedRange(el, CFRange(location: start, length: text.utf16.count))
         switch write(el, final) {
         case .written, .altered:
             // Altered: the control took the text and adjusted it; pasting as well would insert it twice
-            return true
+            return .inserted
         case .refused:
             // The control refused the write, so the preview is still selected and pasting replaces it
             TextInserter.insert(final)
-            return true
+            return .inserted
         }
     }
 
     /// Cancel: remove the preview that was written
     func discard() {
+        caretTask?.cancel()
         defer { reset() }
+        if let el = element, let expected = wholeExpected, !text.isEmpty {
+            if !replaceWholeValue(el, expected: expected, with: ""), Date().timeIntervalSince(wholeWriteAt) < 0.2 {
+                // Cancel can beat the renderer's AX echo. Retry once against the very same element and owned text.
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard let self, !self.same(self.element, el) else { return }
+                    _ = self.replaceWholeValue(el, expected: expected, with: "")
+                }
+            }
+            return
+        }
         guard let el = element, !broken, !text.isEmpty,
               string(el, at: start, length: text.utf16.count) == text else { return }
         setSelectedRange(el, CFRange(location: start, length: text.utf16.count))
@@ -115,8 +166,80 @@ final class InlineComposer {
 
     private func reset() {
         element = nil
+        wholeExpected = nil
         text = ""
         broken = false
+    }
+
+    private func wholeValueHost(_ el: AXUIElement) -> String? {
+        guard let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
+              id == "com.tencent.qq" || id == "cc.hotic.acpira.desktop" else { return nil }
+        // A WKWebView can export its textarea from a separate WebContent process. Verify it is the host's
+        // focused element rather than requiring the element itself to have the host's PID.
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        guard same(copyElement(appEl, kAXFocusedUIElementAttribute), el) else { return nil }
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .success,
+              role as? String == "AXTextArea" else { return nil }
+        return id
+    }
+
+    private func canSetValue(_ el: AXUIElement) -> Bool {
+        var writable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &writable) == .success && writable.boolValue
+    }
+
+    /// Rich content (e.g. a pasted image) may have no representation in AXValue. Only accept a small plain-text tree.
+    private func plainValue(_ el: AXUIElement) -> String? {
+        var pending = [el], checked = 0
+        while let node = pending.popLast() {
+            var out: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &out)
+            if status == .noValue || status == .attributeUnsupported { continue } // Leaf controls may omit AXChildren
+            guard checked < 32, status == .success,
+                  let children = out as? [AXUIElement], children.count + pending.count + checked < 32 else { return nil }
+            for child in children {
+                var role: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success,
+                      let r = role as? String, ["AXGroup", "AXStaticText"].contains(r) else { return nil }
+                if r == "AXGroup" { pending.append(child) }
+            }
+            checked += 1
+        }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    private func replaceWholeValue(_ el: AXUIElement, expected: String, with next: String) -> Bool {
+        // QQ applies the write in its renderer after the AX call returns. Read back before each subsequent
+        // replace/commit/discard; an immediate read of the old value would strand a successfully queued draft.
+        guard plainValue(el) == expected else { return false }
+        if !next.utf16.elementsEqual(expected.utf16),
+           AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, next as CFTypeRef) != .success { return false }
+        if !next.isEmpty { followWholeValueCaret(el, previous: expected, next: next) }
+        return true
+    }
+
+    /// Some web editors leave the caret at zero (or the old end) after replacing AXValue. Wait for the
+    /// renderer to echo this write before setting the range. An editor already tracking the end needs no write.
+    private func followWholeValueCaret(_ el: AXUIElement, previous: String, next: String) {
+        caretTask?.cancel()
+        caretTask = Task { [weak self] in
+            for delay in [16, 32, 64] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.wholeValueHost(el) != nil, let value = self.plainValue(el) else { return }
+                guard value == next else {
+                    if value == previous { continue } // The new value hasn't reached the accessibility tree yet.
+                    return // Edited meanwhile.
+                }
+                let end = value.utf16.count
+                guard let caret = self.selectedRange(el), caret.length == 0, caret.location != end,
+                      caret.location == 0 || caret.location == previous.utf16.count else { return }
+                self.setSelectedRange(el, CFRange(location: end, length: 0))
+            }
+        }
     }
 
     private enum WriteResult {
