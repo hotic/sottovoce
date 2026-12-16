@@ -6,6 +6,7 @@ pub mod engine;
 pub mod features;
 pub mod hotwords;
 pub mod nn;
+pub mod polish;
 pub mod qwen3_asr;
 pub mod sensevoice;
 pub mod server;

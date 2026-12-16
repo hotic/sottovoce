@@ -22,11 +22,13 @@ use serde_json::{json, Value};
 use crate::audio::{decode, DecodeError};
 use crate::engine::{self, Engine, Output};
 use crate::hotwords::{split, HotwordsFile};
+use crate::polish::{PolishError, PolishRequest, PolishService};
 
 pub struct AppState {
     pub engine: Engine,
     pub token: Option<String>,
     pub hotwords: HotwordsFile,
+    pub polish: PolishService,
     pub ffmpeg: PathBuf,
 }
 
@@ -38,6 +40,8 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/polish", post(polish))
+        .route("/v1/polish/status", get(polish_status))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         // Long voice messages can be tens of MB; axum accepts only 2 MB by default
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
@@ -96,6 +100,18 @@ async fn models(State(st): State<Shared>) -> Json<Value> {
     }
     let data: Vec<Value> = ids.iter().map(|i| json!({"id": i, "object": "model", "owned_by": "sottovoce"})).collect();
     Json(json!({ "object": "list", "data": data }))
+}
+
+async fn polish_status(State(st): State<Shared>) -> Json<Value> {
+    Json(json!(st.polish.status()))
+}
+
+async fn polish(State(st): State<Shared>, Json(req): Json<PolishRequest>) -> Result<Json<Value>, ApiError> {
+    match st.polish.polish(req).await {
+        Ok(resp) => Ok(Json(json!(resp))),
+        Err(PolishError::NotConfigured(msg)) => Err(bad_request(msg)),
+        Err(PolishError::Upstream(msg)) => Err(ApiError(StatusCode::BAD_GATEWAY, msg)),
+    }
 }
 
 async fn transcriptions(State(st): State<Shared>, mut form: Multipart) -> Result<Response, ApiError> {

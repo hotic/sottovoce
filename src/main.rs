@@ -12,6 +12,7 @@ use clap::Parser;
 use sottovoce::engine::Engine;
 use sottovoce::hotwords::HotwordsFile;
 use sottovoce::nn::Quant;
+use sottovoce::polish::PolishService;
 use sottovoce::server::{router, AppState};
 
 #[derive(Parser)]
@@ -35,6 +36,9 @@ struct Args {
     /// Global hotwords file, one per line, changes apply immediately; pass an empty string to disable
     #[arg(long, env = "SOTTOVOCE_HOTWORDS", default_value = "~/.config/sottovoce/hotwords.txt")]
     hotwords: String,
+    /// Server-side polish configuration file (JSON), reloaded by mtime; pass an empty string to disable
+    #[arg(long, env = "SOTTOVOCE_POLISH_CONFIG", default_value = "~/.config/sottovoce/polish.json")]
+    polish_config: String,
     #[arg(long, env = "SOTTOVOCE_FFMPEG", default_value = "/opt/homebrew/bin/ffmpeg")]
     ffmpeg: PathBuf,
     /// Set by the dictation app: exit when the parent process goes away, even if it crashed, so no orphaned server
@@ -76,7 +80,8 @@ fn main() -> Result<()> {
     let quant = args.quant.as_deref().map(Quant::parse).transpose()?.flatten();
     let engine = Engine::start(&args.model, preview, language, quant)?;
     let hotwords = HotwordsFile::new(Some(args.hotwords.as_str()).filter(|p| !p.is_empty()).map(expand_home));
-    let state = Arc::new(AppState { engine, token, hotwords, ffmpeg: args.ffmpeg });
+    let polish = PolishService::new(Some(args.polish_config.as_str()).filter(|p| !p.is_empty()).map(expand_home));
+    let state = Arc::new(AppState { engine, token, hotwords, polish, ffmpeg: args.ffmpeg });
 
     let addr: SocketAddr = format!("{}:{}", if args.host == "localhost" { "127.0.0.1" } else { &args.host }, args.port)
         .parse()
