@@ -26,8 +26,8 @@ IDENTITY="Sottovoce Self-Signed"
 
 ensure_identity() {
   [ -f "$KEYCHAIN" ] || security create-keychain -p "" "$KEYCHAIN"
-  security set-keychain-settings "$KEYCHAIN"   # never auto-lock
   security unlock-keychain -p "" "$KEYCHAIN"
+  security set-keychain-settings "$KEYCHAIN"   # never auto-lock
   security find-certificate -c "$IDENTITY" "$KEYCHAIN" >/dev/null 2>&1 && return
   echo "Creating self-signed code signing certificate: $IDENTITY"
   local t; t=$(mktemp -d)
@@ -72,6 +72,19 @@ ditto "$PRODUCTS/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$APP/Contents/Frameworks/Sparkle.framework/XPCServices"
 
 entitlements=Sottovoce.entitlements
+if [ -z "${SOTTOVOCE_SIGN_IDENTITY:-}" ]; then
+  # Reuse an available Developer ID identity automatically (matching an installed app first)
+  # so local rebuilds don't prompt for the fallback self-signed keychain or invalidate TCC grants
+  available_dev_ids=$({ security find-identity -v -p codesigning 2>/dev/null || true; } \
+    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p')
+  installed_id=$({ codesign -dvv /Applications/Sottovoce.app 2>&1 || true; } \
+    | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -1)
+  if [ -n "$installed_id" ] && printf '%s\n' "$available_dev_ids" | grep -Fxq "$installed_id"; then
+    SOTTOVOCE_SIGN_IDENTITY="$installed_id"
+  elif [ -n "$available_dev_ids" ] && [ "$(printf '%s\n' "$available_dev_ids" | wc -l | tr -d ' ')" -eq 1 ]; then
+    SOTTOVOCE_SIGN_IDENTITY="$available_dev_ids"
+  fi
+fi
 if [ -n "${SOTTOVOCE_SIGN_IDENTITY:-}" ]; then
   sign=(--sign "$SOTTOVOCE_SIGN_IDENTITY" --timestamp)
 else
