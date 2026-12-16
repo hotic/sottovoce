@@ -134,6 +134,20 @@ final class Controller: ObservableObject {
     /// Global monitors only take effect after re-registering once Accessibility is granted
     func startMonitoring() { hotkeys.start() }
 
+    /// Record a new trigger shortcut through the active event tap (cancels any active recording first).
+    func beginShortcutCapture(
+        onPreview: @escaping (String?) -> Void,
+        onReject: @escaping (String) -> Void,
+        onFinish: @escaping (HotkeyMonitor.CaptureResult) -> Void
+    ) -> Bool {
+        if case .recording = phase { cancel() }
+        return hotkeys.beginCapture(onPreview: onPreview, onReject: onReject, onFinish: onFinish)
+    }
+
+    func cancelShortcutCapture() {
+        hotkeys.cancelCapture()
+    }
+
     /// Pre-build the microphone engine from the current settings (also called when the microphone or
     /// always-on setting changes). Skipped without microphone permission, to avoid a prompt at launch
     func applyMicSettings() {

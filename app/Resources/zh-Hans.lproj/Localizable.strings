@@ -60,13 +60,30 @@
 /* Shortcut page */
 "Hold to talk" = "按住说话";
 "Hold to dictate, release to finish" = "按住可语音输入，松手结束";
+"Click to record a key or combination" = "点击录制按键或组合键，按住说话、松手结束";
+"Press shortcut…" = "请按下快捷键…";
+"Cancel" = "取消";
+"Reset to Right ⌥" = "恢复默认（右 ⌥）";
+"Press a modifier key, a function key (such as F5), or a key combination. Press Esc to cancel." = "可按单个修饰键、功能键（如 F5 听写键）或组合键，按 Esc 取消";
+"Combine regular keys with a modifier, or press a modifier or function key" = "普通按键请搭配修饰键使用，或直接按修饰键、功能键";
+"Grant Accessibility permission in General first to record shortcuts" = "请先在「通用」中授予辅助功能权限，再录制快捷键";
 "Tap for hands-free" = "轻按开启免提";
 "Tap to start, tap again to finish, Esc to cancel" = "点一下开始，再点一下结束，Esc 取消";
 "Pressing another key while holding cancels, as it's likely a shortcut" = "按住时再按别的键会取消，那多半是快捷键";
+"Takes over the F5 Dictation key so macOS Dictation won't open" = "接管 F5 听写键，按下时不再触发系统听写";
+"Intercepted globally while active so the frontmost app won't receive it" = "全局拦截该快捷键，不会传给当前应用";
 "Right ⌥" = "右 ⌥";
+"Left ⌥" = "左 ⌥";
 "Right ⌘" = "右 ⌘";
+"Left ⌘" = "左 ⌘";
 "Right ⌃" = "右 ⌃";
+"Left ⌃" = "左 ⌃";
 "Right ⇧" = "右 ⇧";
+"Left ⇧" = "左 ⇧";
+"F5 (Dictation)" = "F5（听写）";
+"F4 (Spotlight)" = "F4（聚焦）";
+"F6 (Focus)" = "F6（专注）";
+"Space" = "空格";
 
 /* Dictation page */
 "Automatic" = "自动检测";
