@@ -2,22 +2,30 @@
 name = "sottovoce"
 version = "0.2.0"
 edition = "2021"
-description = "Always-on local speech recognition server (Qwen3-ASR on MLX) with an OpenAI-compatible API"
+description = "Always-on local speech recognition server (Qwen3-ASR on MLX / Candle) with an OpenAI-compatible API"
 publish = false
 
+[features]
+# Default enables the platform-appropriate backend automatically:
+# - macOS Apple Silicon (aarch64): MLX (mlx-rs is only in macos/aarch64 target deps)
+# - Linux, Windows, Intel macOS: Candle CPU (candle-core/nn are only in non-macos/aarch64 target deps)
+default = ["mlx", "candle"]
+mlx = ["dep:mlx-rs"]
+candle = ["dep:candle-core", "dep:candle-nn"]
+candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
+
 [dependencies]
-# Inference: Rust bindings for MLX; MLX is compiled from source at build time (needs the Xcode Metal toolchain)
-mlx-rs = "0.32"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 realfft = "3.5"
 # HTTP
 axum = { version = "0.8", features = ["multipart"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 # Misc
 clap = { version = "4", features = ["derive", "env"] }
 fancy-regex = "0.14"
@@ -26,6 +34,28 @@ anyhow = "1"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+# Apple Silicon inference: Rust bindings for MLX (compiled from source; needs Xcode Metal toolchain)
+mlx-rs = { version = "0.32", optional = true }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+# Cross-platform inference (Linux / Windows / Intel macOS): pure-Rust Candle (CPU + optional CUDA)
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
 
 [profile.release]
 debug = "line-tables-only"

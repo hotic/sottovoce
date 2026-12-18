@@ -30,6 +30,7 @@ pub struct AppState {
     pub hotwords: HotwordsFile,
     pub polish: PolishService,
     pub ffmpeg: PathBuf,
+    pub instance_id: String,
 }
 
 type Shared = Arc<AppState>;
@@ -89,8 +90,15 @@ async fn auth(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAdd
 }
 
 async fn health(State(st): State<Shared>) -> Json<Value> {
-    // Listening starts only after the models load, so any response means the server is ready
-    Json(json!({ "ok": true, "model": st.engine.model_id }))
+    // Listening starts only after the models load, so any response means the server is ready.
+    // `ok` and `model` keep v0.2.0 compatibility; `backend`, `device`, and `instance_id` are additive.
+    Json(json!({
+        "ok": true,
+        "model": st.engine.model_id,
+        "backend": st.engine.backend,
+        "device": st.engine.device,
+        "instance_id": st.instance_id,
+    }))
 }
 
 async fn models(State(st): State<Shared>) -> Json<Value> {

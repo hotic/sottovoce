@@ -38,26 +38,47 @@ pub fn decode(data: &[u8], suffix: &str, ffmpeg: &PathBuf) -> Result<Vec<f32>, D
             .tempfile()?;
         f.write_all(data)?;
         f.flush()?;
-        let out = Command::new(ffmpeg)
-            // Only the uploaded temp file itself may be opened, and only as one of the formats above
-            .args(["-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", DEMUXERS, "-i"])
+        let mut cmd = Command::new(ffmpeg);
+        // Only the uploaded temp file itself may be opened, and only as one of the formats above
+        cmd.args(["-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", DEMUXERS, "-i"])
             .arg(f.path())
-            .args(["-f", "f32le", "-ac", "1", "-ar", &SAMPLE_RATE.to_string(), "pipe:1"])
-            .output()
-            .map_err(|e| match e.kind() {
-                // Only 16 kHz mono WAV skips ffmpeg; the dictation app sends that, other clients may not
-                std::io::ErrorKind::NotFound => anyhow!(
-                    "ffmpeg not found at {}; install it (brew install ffmpeg) to accept audio other than 16 kHz mono 16-bit WAV",
-                    ffmpeg.display()
-                ),
-                _ => anyhow!("failed to run ffmpeg ({}): {e}", ffmpeg.display()),
-            })?;
+            .args(["-f", "f32le", "-ac", "1", "-ar", &SAMPLE_RATE.to_string(), "pipe:1"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().map_err(|e| match e.kind() {
+            // Only 16 kHz mono WAV skips ffmpeg; the dictation app sends that, other clients may not
+            std::io::ErrorKind::NotFound => anyhow!(
+                "ffmpeg not found at {}; install ffmpeg ({}) to accept audio other than 16 kHz mono 16-bit WAV",
+                ffmpeg.display(),
+                ffmpeg_install_hint()
+            ),
+            _ => anyhow!("failed to run ffmpeg ({}): {e}", ffmpeg.display()),
+        })?;
         if !out.status.success() {
             bail!("audio decoding failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        Ok(out.stdout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(out.stdout.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
     };
     check(run().map_err(|e| DecodeError(e.to_string()))?)
+}
+
+fn ffmpeg_install_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "brew install ffmpeg"
+    }
+    #[cfg(windows)]
+    {
+        "winget install Gyan.FFmpeg"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "e.g. apt install ffmpeg"
+    }
 }
 
 fn check(pcm: Vec<f32>) -> Result<Vec<f32>, DecodeError> {
@@ -91,7 +112,7 @@ pub fn fast_wav(data: &[u8]) -> Option<Vec<f32>> {
                 }
             }
             b"data" if fmt_ok => {
-                return Some(body.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect());
+                return Some(body.as_chunks::<2>().0.iter().map(|&c| i16::from_le_bytes(c) as f32 / 32768.0).collect());
             }
             _ => {}
         }

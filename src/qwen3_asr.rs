@@ -447,7 +447,7 @@ impl AudioEncoder {
     fn forward(&self, mel: &[f32], frames: usize) -> Result<Array> {
         // Split into 100-frame chunks, zero-pad to equal length and run the convolutions on them together
         let mut lens = vec![self.chunk; frames / self.chunk];
-        if frames % self.chunk != 0 {
+        if !frames.is_multiple_of(self.chunk) {
             lens.push(frames % self.chunk);
         }
         let max_len = *lens.iter().max().ok_or_else(|| anyhow!("audio is too short"))?;

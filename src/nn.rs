@@ -194,24 +194,7 @@ impl Embedding {
     }
 }
 
-/// Resolve a model id to a local directory: existing paths are used as is, otherwise look it up in the Hugging Face
-/// cache layout `<cache>/models--org--name/snapshots/<refs/main>`. The server runs offline and never downloads.
+/// Resolve a model id to a local directory using the shared cross-platform Hugging Face cache resolver.
 pub fn resolve_model_dir(id: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(id);
-    if p.is_dir() {
-        return Ok(p);
-    }
-    let cache = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub")))
-        .ok_or_else(|| anyhow!("Hugging Face cache directory not found"))?;
-    let repo = cache.join(format!("models--{}", id.replace('/', "--")));
-    let rev = std::fs::read_to_string(repo.join("refs/main"))
-        .with_context(|| format!("model {id} not found locally ({}); download it first with huggingface-cli download", repo.display()))?;
-    let dir = repo.join("snapshots").join(rev.trim());
-    if !dir.is_dir() {
-        bail!("model snapshot directory does not exist: {}", dir.display());
-    }
-    Ok(dir)
+    crate::model_store::resolve_model_dir(id)
 }

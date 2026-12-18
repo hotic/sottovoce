@@ -1,41 +1,49 @@
 //! Recognition engine: models are loaded once and all inference runs serially on one dedicated thread.
 //!
-//! Besides the main model, an optional preview model (SenseVoice-Small by default, a few tens of ms per call)
-//! lets dictation clients show text while the user is still speaking; the final transcript after release still
-//! comes from the main model. Both models share the same thread.
+//! Supports two compile-time backends selected cleanly by platform + Cargo feature:
+//! - macOS Apple Silicon (`mlx` feature): MLX + Metal (`Qwen3Asr` + optional `SenseVoice`)
+//! - Windows / Linux / x86_64 (`candle` feature): Candle CPU / optional CUDA (`Qwen3Asr` + optional `SenseVoice`)
 //!
-//! MLX streams are bound to threads, so a model must run inference on the thread that loaded it.
-//! There is only one GPU anyway, so serial execution doubles as the request queue (first come, first served).
+//! A bounded queue provides backpressure, and abandoned requests whose caller disconnected are skipped
+//! before invoking the model so slow/stale previews never block final dictations.
 
 use std::sync::mpsc;
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use tokio::sync::oneshot;
 
 use crate::audio::SAMPLE_RATE;
-use crate::nn::{resolve_model_dir, Quant};
-use crate::qwen3_asr::Qwen3Asr;
-use crate::sensevoice::SenseVoice;
+use crate::text_common::{build_system_prompt, map_language_name};
 
-/// Upper bound on MLX's buffer cache (freed GPU buffers kept for reuse)
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+use crate::nn::{resolve_model_dir, Quant as MlxQuant};
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+use crate::qwen3_asr::Qwen3Asr as MlxQwen3Asr;
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+use crate::sensevoice::SenseVoice as MlxSenseVoice;
+
+#[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+use crate::candle_backend::qwen3_asr::Qwen3Asr as CandleQwen3Asr;
+#[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+use crate::candle_backend::sensevoice::SenseVoice as CandleSenseVoice;
+#[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+use crate::candle_backend::{resolve_device, CandleQuant, DeviceChoice};
+#[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+use crate::model_store::resolve_model_dir;
+
+#[cfg(not(any(
+    all(feature = "mlx", target_os = "macos", target_arch = "aarch64"),
+    all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))
+)))]
+compile_error!("Enable either the `mlx` backend (macOS Apple Silicon) or `candle` backend (Linux/Windows/x86_64).");
+
+/// Upper bound on MLX's buffer cache (freed GPU buffers kept for reuse).
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 const CACHE_LIMIT: usize = 1 << 30;
 
-/// The OpenAI API passes ISO codes; Qwen3-ASR expects English language names
-const LANGUAGES: &[(&str, &str)] = &[
-    ("zh", "Chinese"),
-    ("cmn", "Chinese"),
-    ("yue", "Cantonese"),
-    ("en", "English"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("es", "Spanish"),
-    ("ru", "Russian"),
-    ("it", "Italian"),
-    ("pt", "Portuguese"),
-];
+/// Maximum queued requests waiting on the single-threaded inference worker.
+const QUEUE_CAPACITY: usize = 32;
 
 pub struct Output {
     pub text: String,
@@ -52,115 +60,231 @@ pub struct Request {
     pub preview: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub model_id: String,
+    pub preview_id: Option<String>,
+    pub default_language: Option<String>,
+    pub quant: Option<String>,
+    /// Backend device preference (`auto`, `cpu`, `cuda`, `cuda:0`, `metal`).
+    pub device: String,
+}
+
 type Job = (Request, oneshot::Sender<Result<Output>>);
 
 pub struct Engine {
     pub model_id: String,
     pub has_preview: bool,
-    tx: mpsc::Sender<Job>,
+    pub backend: &'static str,
+    pub device: String,
+    tx: mpsc::SyncSender<Job>,
 }
 
+struct ReadyInfo {
+    has_preview: bool,
+    backend: &'static str,
+    device: String,
+}
+
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 struct Worker {
-    main: Qwen3Asr,
-    preview: Option<SenseVoice>,
+    main: MlxQwen3Asr,
+    preview: Option<MlxSenseVoice>,
+    default_language: Option<String>,
+}
+
+#[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+struct Worker {
+    main: CandleQwen3Asr,
+    preview: Option<CandleSenseVoice>,
     default_language: Option<String>,
 }
 
 impl Engine {
-    /// Start the inference thread and load the models on it; returns once loading succeeds (or fails)
-    pub fn start(
-        model_id: &str,
-        preview_id: Option<&str>,
-        default_language: Option<String>,
-        quant: Option<Quant>,
-    ) -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<bool>>();
-        let (model, preview) = (model_id.to_string(), preview_id.map(str::to_string));
+    /// Start the inference thread and load the models on it; returns once loading succeeds (or fails).
+    pub fn start(cfg: EngineConfig) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<ReadyInfo>>();
+        let model_id = cfg.model_id.clone();
+
         std::thread::Builder::new().name("asr".into()).spawn(move || {
-            // The KV cache grows by concatenation, so every decoding step frees buffers one token too small to be
-            // reused. Unbounded, MLX keeps them all: a 2000-token generation cached 50 GB. The cap only limits what
-            // is kept for reuse, never what a request can allocate
+            #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
             let _ = mlx_rs::memory::set_cache_limit(CACHE_LIMIT);
-            let worker = match Worker::load(&model, preview.as_deref(), default_language, quant) {
-                Ok(w) => w,
+
+            let (worker, info) = match Worker::load(&cfg) {
+                Ok(pair) => pair,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(worker.preview.is_some()));
+            let _ = ready_tx.send(Ok(info));
+
             for (req, reply) in rx {
+                // Skip jobs whose HTTP caller already timed out or disconnected while queued.
+                if reply.is_closed() {
+                    continue;
+                }
                 let _ = reply.send(worker.run(req));
-                // Release MLX's buffer cache right after replying so clients never wait for it,
-                // while preventing buffer-pool fragmentation across back-to-back long requests
+                #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
                 let _ = mlx_rs::memory::clear_cache();
             }
         })?;
-        let has_preview = ready_rx.recv().map_err(|_| anyhow!("inference thread exited unexpectedly"))??;
-        Ok(Self { model_id: model_id.to_string(), has_preview, tx })
+
+        let info = ready_rx
+            .recv()
+            .map_err(|_| anyhow!("inference thread exited unexpectedly"))??;
+        Ok(Self {
+            model_id,
+            has_preview: info.has_preview,
+            backend: info.backend,
+            device: info.device,
+            tx,
+        })
     }
 
     pub async fn transcribe(&self, req: Request) -> Result<Output> {
         let (reply, rx) = oneshot::channel();
-        self.tx.send((req, reply)).map_err(|_| anyhow!("inference thread has exited"))?;
+        match self.tx.try_send((req, reply)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => bail!("inference queue is full; try again shortly"),
+            Err(mpsc::TrySendError::Disconnected(_)) => bail!("inference thread has exited"),
+        }
         rx.await.map_err(|_| anyhow!("inference thread has exited"))?
     }
 }
 
 impl Worker {
-    fn load(model_id: &str, preview_id: Option<&str>, default_language: Option<String>, quant: Option<Quant>) -> Result<Self> {
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    fn load(cfg: &EngineConfig) -> Result<(Self, ReadyInfo)> {
+        let dev = cfg.device.trim().to_ascii_lowercase();
+        if !dev.is_empty() && dev != "auto" && dev != "metal" {
+            bail!("MLX backend on Apple Silicon supports only --device auto or metal (got {:?})", cfg.device);
+        }
+        let quant = cfg.quant.as_deref().map(MlxQuant::parse).transpose()?.flatten();
         let silence = vec![0f32; SAMPLE_RATE];
         let t = Instant::now();
-        let main = Qwen3Asr::load_with_quant(&resolve_model_dir(model_id)?, quant)?;
-        // Warm up once so the first request does not pay for kernel compilation
+        let main = MlxQwen3Asr::load_with_quant(&resolve_model_dir(&cfg.model_id)?, quant)?;
         main.transcribe(&silence, None, None)?;
         let q_tag = match quant {
             Some(q) => format!(" [quant {}bit-g{}]", q.bits, q.group_size),
             None => String::new(),
         };
-        log::info!("model loaded: {model_id}{q_tag} ({:.1}s)", t.elapsed().as_secs_f64());
-        let preview = match preview_id {
+        log::info!(
+            "model loaded (mlx/metal): {}{q_tag} ({:.1}s)",
+            cfg.model_id,
+            t.elapsed().as_secs_f64()
+        );
+        let preview = match cfg.preview_id.as_deref() {
             Some(id) => {
                 let t = Instant::now();
-                let m = SenseVoice::load(&resolve_model_dir(id)?)?;
+                let m = MlxSenseVoice::load(&resolve_model_dir(id)?)?;
                 m.transcribe(&silence, "auto")?;
-                log::info!("preview model loaded: {id} ({:.1}s)", t.elapsed().as_secs_f64());
+                log::info!("preview model loaded (mlx/metal): {id} ({:.1}s)", t.elapsed().as_secs_f64());
                 Some(m)
             }
             None => None,
         };
-        Ok(Self { main, preview, default_language })
+        let has_preview = preview.is_some();
+        Ok((
+            Self {
+                main,
+                preview,
+                default_language: cfg.default_language.clone(),
+            },
+            ReadyInfo {
+                has_preview,
+                backend: "mlx",
+                device: "metal".into(),
+            },
+        ))
+    }
+
+    #[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
+    fn load(cfg: &EngineConfig) -> Result<(Self, ReadyInfo)> {
+        let choice = DeviceChoice::parse(&cfg.device)?;
+        let (device, device_label) = resolve_device(choice)?;
+        let quant = CandleQuant::parse(cfg.quant.as_deref(), &device)?;
+        let silence = vec![0f32; SAMPLE_RATE];
+
+        let t = Instant::now();
+        let main = CandleQwen3Asr::load(&resolve_model_dir(&cfg.model_id)?, &device, quant)?;
+        // Warm up once so kernel compilation / allocation happens before listening.
+        main.transcribe(&silence, None, None)?;
+        log::info!(
+            "model loaded (candle/{device_label}, {}): {} ({:.1}s)",
+            quant.label(),
+            cfg.model_id,
+            t.elapsed().as_secs_f64()
+        );
+
+        let preview = match cfg.preview_id.as_deref() {
+            Some(id) => {
+                let t = Instant::now();
+                let m = CandleSenseVoice::load(&resolve_model_dir(id)?, &device, quant)?;
+                m.transcribe(&silence, "auto")?;
+                log::info!(
+                    "preview model loaded (candle/{device_label}, {}): {id} ({:.1}s)",
+                    quant.label(),
+                    t.elapsed().as_secs_f64()
+                );
+                Some(m)
+            }
+            None => None,
+        };
+        let has_preview = preview.is_some();
+        Ok((
+            Self {
+                main,
+                preview,
+                default_language: cfg.default_language.clone(),
+            },
+            ReadyInfo {
+                has_preview,
+                backend: "candle",
+                device: device_label,
+            },
+        ))
     }
 
     fn run(&self, req: Request) -> Result<Output> {
         let audio_s = req.pcm.len() as f64 / SAMPLE_RATE as f64;
         let lang = req.language.filter(|l| !l.is_empty()).or_else(|| self.default_language.clone());
         let t = Instant::now();
-        if let (true, Some(preview)) = (req.preview, &self.preview) {
-            // Preview: fast but rough, no prompt or hotword support; requests are frequent, so they are not logged
+        if req.preview {
+            let Some(preview) = &self.preview else {
+                bail!("preview model is not loaded");
+            };
+            // Preview: fast but rough, no prompt or hotword support; requests are frequent, so they are not logged.
             let lang = lang.unwrap_or_else(|| "auto".into()).to_lowercase();
-            let lang = if ["zh", "en", "yue", "ja", "ko"].contains(&lang.as_str()) { lang } else { "auto".into() };
+            let lang = if ["zh", "en", "yue", "ja", "ko"].contains(&lang.as_str()) {
+                lang
+            } else {
+                "auto".into()
+            };
             let text = preview.transcribe(&req.pcm, &lang)?;
-            return Ok(Output { text, language: None, audio_s, elapsed_s: t.elapsed().as_secs_f64() });
+            return Ok(Output {
+                text,
+                language: None,
+                audio_s,
+                elapsed_s: t.elapsed().as_secs_f64(),
+            });
         }
 
-        let lang = lang.map(|l| {
-            let lower = l.to_lowercase();
-            LANGUAGES.iter().find(|(k, _)| *k == lower).map(|(_, v)| v.to_string()).unwrap_or(l)
-        });
-        // Qwen3-ASR takes context biasing via the system prompt: hotwords joined with commas, on a new line after the prompt
-        let prompt = req.prompt.filter(|p| !p.is_empty());
-        let words = req.hotwords.join(", ");
-        let system = match (prompt, words.is_empty()) {
-            (Some(p), false) => Some(format!("{p}\n{words}")),
-            (Some(p), true) => Some(p),
-            (None, false) => Some(words),
-            (None, true) => None,
-        };
+        let lang = lang.map(map_language_name);
+        let system = build_system_prompt(req.prompt, &req.hotwords);
         let out = self.main.transcribe(&req.pcm, lang.as_deref(), system.as_deref())?;
         let elapsed = t.elapsed().as_secs_f64();
-        log::info!("transcribed {audio_s:.1}s of audio in {:.0}ms, {} chars", elapsed * 1000.0, out.text.chars().count());
-        Ok(Output { text: out.text, language: out.language.or(lang), audio_s, elapsed_s: elapsed })
+        log::info!(
+            "transcribed {audio_s:.1}s of audio in {:.0}ms, {} chars",
+            elapsed * 1000.0,
+            out.text.chars().count()
+        );
+        Ok(Output {
+            text: out.text,
+            language: out.language.or(lang),
+            audio_s,
+            elapsed_s: elapsed,
+        })
     }
 }
