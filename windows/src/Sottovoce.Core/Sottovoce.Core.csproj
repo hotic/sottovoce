@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Platform-agnostic client core: preferences, HTTP transcriber/polisher, WAV/VAD, dictation state machine. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Sottovoce.Core</RootNamespace>
+  </PropertyGroup>
+
+</Project>

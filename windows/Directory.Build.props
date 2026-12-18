@@ -1,0 +1,11 @@
+<Project>
+  <!-- Shared build settings and version synced with Cargo.toml. -->
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Version>0.2.0</Version>
+    <Product>Sottovoce</Product>
+    <Copyright>Sottovoce contributors</Copyright>
+  </PropertyGroup>
+</Project>
