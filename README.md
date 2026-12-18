@@ -11,8 +11,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20·%20Apple%20Silicon-black?logo=apple" alt="macOS on Apple Silicon">
-  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20MLX-orange?logo=rust" alt="Built with Rust and MLX">
+  <img src="https://img.shields.io/badge/platform-macOS%20·%20Windows%20·%20Linux-black" alt="macOS, Windows, and Linux">
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20MLX%20%2F%20Candle-orange?logo=rust" alt="Built with Rust, MLX, and Candle">
 </p>
 
 <p align="center"><strong>English</strong> ｜ <a href="README.zh.md">简体中文</a></p>
@@ -42,7 +42,7 @@ flowchart LR
   C2["Any OpenAI-compatible client"] -->|LAN / Tailscale + token| S
 ```
 
-The server needs Apple Silicon. It runs inside the app, or on its own as a command-line program. Clients only need HTTP, so any OS can use it. There is no native Windows dictation client yet. One is planned, and until then Windows machines can call the API directly.
+The server runs on **macOS (Apple Silicon via MLX)**, **Linux (CPU / NVIDIA CUDA via Candle)**, and **Windows (CPU / NVIDIA CUDA via Candle)**. Desktop dictation apps are provided for **macOS (`app/`, SwiftUI)** and **Windows (`windows/`, .NET 10 + WinUI 3)**; Linux is CLI / server only. Windows PCs without a GPU can connect straight to a remote Mac or Linux Sottovoce server in Remote mode without downloading models locally.
 
 ## Install
 
@@ -112,6 +112,26 @@ Memory use, measured with Activity Monitor rather than `ps`, since MLX keeps wei
 | Qwen3-ASR 0.6B only | about 1.1 GB |
 
 Requests are processed one at a time in arrival order.
+
+### CLI & Service Control (macOS / Linux / Windows)
+
+Direct invocation (`sottovoce --host ... --port ...`) remains supported for backward compatibility. Subcommands manage the background server, models, hotwords, and OS services without initializing the inference engine:
+
+```sh
+sottovoce models list
+sottovoce models download 0.6b                # or 1.7b / preview / Hugging Face org/name
+sottovoce serve --port 8008                   # foreground server (add --device cuda on CUDA builds)
+sottovoce start --port 8008                   # background daemon (waits for verified readiness)
+sottovoce status                              # PID, lock, model, backend/device, config paths
+sottovoce health                              # exits 0 when healthy
+sottovoce transcribe speech.wav               # transcribe a local file via the running server
+sottovoce stop                                # graceful stop (SIGTERM on Unix, named event on Windows)
+sottovoce restart --reuse-args                # stop and relaunch with previous flags
+sottovoce hotwords path | show | add "Sottovoce"
+sottovoce service install | status | uninstall # systemd --user (Linux), LaunchAgent (macOS), Task Scheduler (Windows)
+```
+
+On Linux / Windows with NVIDIA GPUs, build with CUDA support using `cargo build --release --features candle-cuda`. Standard CPU builds (`cargo build --release`) require no CUDA libraries and run out of the box on any x86_64 or arm64 host. For Linux `systemd --user` deployments, see `deploy/sottovoce.service`. For the Windows 11 native desktop app, see `windows/README.md`.
 
 ### Run it in the background
 

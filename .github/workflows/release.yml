@@ -27,7 +27,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
+          persist-credentials: false
+      - name: Check the version against the Release
+        if: env.PUBLISH == 'true'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
   dmg:
+    needs: verify-version
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -35,7 +56,6 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
       PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Check signing credentials
@@ -118,6 +138,8 @@ jobs:
       # the Release ends up with, and replaces one an earlier attempt may have attached
       - name: Attach the DMG to the Release
         if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           dmg=$(basename app/build/Sottovoce-*.dmg)
           if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$dmg"; then
@@ -134,6 +156,7 @@ jobs:
       - name: Publish the update feed
         if: env.PUBLISH == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           if [ -z "$SPARKLE_PRIVATE_KEY" ]; then
@@ -144,3 +167,106 @@ jobs:
           gh release download "$RELEASE_TAG" --pattern "$dmg" --dir "$RUNNER_TEMP/feed"
           app/appcast.sh "$RELEASE_TAG" "$RUNNER_TEMP/feed/$dmg"
           gh release upload "$RELEASE_TAG" app/build/appcast.xml --clobber
+
+  linux-cli:
+    needs: verify-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Linux CLI/server (Candle CPU)
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          cargo build --release --locked
+          stage="dist/sottovoce-${version}-linux-x86_64"
+          mkdir -p "$stage"
+          cp target/release/sottovoce deploy/sottovoce.service LICENSE README.md "$stage/"
+          tar -C dist -czf "dist/sottovoce-${version}-linux-x86_64.tar.gz" "sottovoce-${version}-linux-x86_64"
+          (cd dist && sha256sum "sottovoce-${version}-linux-x86_64.tar.gz" > sottovoce-linux-x86_64.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sottovoce-linux-x86_64
+          path: |
+            dist/sottovoce-*-linux-x86_64.tar.gz
+            dist/sottovoce-linux-x86_64.sha256
+          if-no-files-found: error
+          retention-days: 30
+      # Keep an already-attached archive on retry (never --clobber published tarballs) and upload checksum last.
+      - name: Attach Linux tarball to Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tgz=$(basename dist/sottovoce-*-linux-x86_64.tar.gz)
+          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$tgz"; then
+            gh release download "$RELEASE_TAG" --pattern "$tgz" --dir "$RUNNER_TEMP/published-linux"
+            (cd "$RUNNER_TEMP/published-linux" && sha256sum "$tgz") > dist/sottovoce-linux-x86_64.sha256
+          else
+            gh release upload "$RELEASE_TAG" "dist/$tgz"
+          fi
+          gh release upload "$RELEASE_TAG" dist/sottovoce-linux-x86_64.sha256 --clobber
+
+  windows-app:
+    needs: verify-version
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build and package Windows WinUI 3 app + CPU server
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cd windows
+          .\scripts\package.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sottovoce-win-x64
+          path: |
+            windows/dist/Sottovoce-*-win-x64.zip
+            windows/dist/Sottovoce-win-x64.sha256
+          if-no-files-found: error
+          retention-days: 30
+      # Keep an already-attached ZIP on retry (never --clobber published bundles) and upload checksum last.
+      - name: Attach Windows ZIP to Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = Get-ChildItem windows/dist/Sottovoce-*-win-x64.zip | Select-Object -First 1
+          $assets = gh release view "$env:RELEASE_TAG" --json assets --jq '.assets[].name'
+          if ($assets -contains $zip.Name) {
+            New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\published-win" | Out-Null
+            gh release download "$env:RELEASE_TAG" --pattern $zip.Name --dir "$env:RUNNER_TEMP\published-win"
+            $hash = (Get-FileHash "$env:RUNNER_TEMP\published-win\$($zip.Name)" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($zip.Name)" | Set-Content -Encoding Ascii windows/dist/Sottovoce-win-x64.sha256
+          } else {
+            gh release upload "$env:RELEASE_TAG" $zip.FullName
+          }
+          gh release upload "$env:RELEASE_TAG" windows/dist/Sottovoce-win-x64.sha256 --clobber

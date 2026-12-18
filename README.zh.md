@@ -11,8 +11,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20·%20Apple%20Silicon-black?logo=apple" alt="macOS，Apple Silicon">
-  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20MLX-orange?logo=rust" alt="Rust 与 MLX 编写">
+  <img src="https://img.shields.io/badge/platform-macOS%20·%20Windows%20·%20Linux-black" alt="macOS、Windows 与 Linux">
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20MLX%20%2F%20Candle-orange?logo=rust" alt="Rust 与 MLX / Candle 编写">
 </p>
 
 <p align="center"><a href="README.md">English</a> ｜ <strong>简体中文</strong></p>
@@ -42,7 +42,7 @@ flowchart LR
   C2["任意 OpenAI 兼容客户端"] -->|局域网 / Tailscale + 令牌| S
 ```
 
-服务端需要 Apple Silicon，可以跑在 app 里，也可以作为命令行程序单独跑。客户端只要能发 HTTP 请求，什么系统都行。目前还没有 Windows 原生听写客户端，已列入计划；在那之前，Windows 机器可以直接调接口。
+服务端支持 **macOS（Apple Silicon，MLX）**、**Linux（Candle CPU / NVIDIA CUDA）** 和 **Windows（Candle CPU / NVIDIA CUDA）**。桌面听写客户端提供 **macOS（`app/`，SwiftUI）** 与 **Windows（`windows/`，.NET 10 + WinUI 3）** 两个版本；Linux 仅提供命令行与服务端模式。无独显的 Windows 电脑可直接在远程模式下连接局域网或 Tailscale 上的 Mac / Linux 服务端，无需本地下载模型。
 
 ## 安装
 
@@ -112,6 +112,26 @@ app 的服务端默认监听 8008 端口，和其他程序冲突时可以在「�
 | 只加载 Qwen3-ASR 0.6B | 约 1.1 GB |
 
 请求按到达顺序逐个处理。
+
+### 命令行与服务管理（macOS / Linux / Windows）
+
+直接传参启动服务端（`sottovoce --host ... --port ...`）保持完全兼容；同时提供一组不加载模型即可执行的管理子命令：
+
+```sh
+sottovoce models list
+sottovoce models download 0.6b                # 支持 0.6b / 1.7b / preview 或 HF 仓库名
+sottovoce serve --port 8008                   # 前台启动（CUDA 版本可加 --device cuda）
+sottovoce start --port 8008                   # 后台启动并等待就绪
+sottovoce status                              # 查看进程、端口锁、模型与后端状态
+sottovoce health                              # 健康检查（正常退出码 0）
+sottovoce transcribe speech.wav               # 发送本地音频给运行中的服务端转写
+sottovoce stop                                # 优雅停止（Unix 发 SIGTERM，Windows 发命名事件）
+sottovoce restart --reuse-args                # 重启并复用上次参数
+sottovoce hotwords path | show | add "Sottovoce"
+sottovoce service install | status | uninstall # Linux systemd --user / macOS LaunchAgent / Windows 计划任务
+```
+
+Linux 与 Windows 上默认 `cargo build --release` 生成零外部 DLL 依赖的纯 CPU 版本；有 NVIDIA 显卡与 CUDA Toolkit 时可用 `cargo build --release --features candle-cuda` 编译 CUDA 版本。Linux 服务模板见 `deploy/sottovoce.service`，Windows 桌面客户端说明见 `windows/README.md`。
 
 ### 后台常驻
 

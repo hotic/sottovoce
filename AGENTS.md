@@ -6,16 +6,14 @@ If `AGENTS.local.md` exists (it is gitignored), read it too: it describes the ma
 
 ## Layout
 
-- `src/main.rs`: CLI entry point, arguments, logging, loads the models before listening, graceful shutdown on SIGTERM
-- `src/server.rs`: axum routes, both transcription endpoints, optional bearer token, token-free `/health`; error responses keep FastAPI's `{"detail": ...}` shape
-- `src/engine.rs`: the inference thread; the main model and the preview model (SenseVoice) are both loaded and run on one dedicated thread, with a channel acting as the request queue
-- `src/qwen3_asr.rs`: Qwen3-ASR audio encoder, text decoder (8-bit quantized), Qwen2 BPE tokenizer, greedy decoding
-- `src/sensevoice.rs`: SenseVoice SANM encoder and CTC decoding; the sentencepiece vocabulary is parsed straight from the protobuf
-- `src/features.rs`: Whisper log-mel and Kaldi fbank, computed on the CPU
-- `src/nn.rs`: weight maps, plain and quantized linear / embedding layers, Hugging Face cache lookup
-- `src/hotwords.rs`: the global hotwords file and replacement rules
-- `src/audio.rs`: decodes any format to 16 kHz mono f32 through ffmpeg; a WAV that is already 16 kHz mono 16-bit is read directly, saving one ffmpeg process (about 26 ms)
-- `deploy/sh.asgard.sottovoce.server.plist`: per-user LaunchAgent template
+- `src/main.rs` & `src/cli.rs`: dual-track CLI entry point; legacy direct flags keep working identically, while subcommands (`serve`, `start`, `stop`, `restart`, `status`, `health`, `transcribe`, `models`, `hotwords`, `service`) dispatch before backend initialization
+- `src/server.rs`: axum routes, both transcription endpoints, polish endpoints, optional bearer token, token-free `/health` (with additive `backend`, `device`, `instance_id` fields); error responses keep FastAPI's `{"detail": ...}` shape
+- `src/engine.rs`: single-threaded bounded inference worker (`sync_channel(32)`) dispatching to MLX on `macos/aarch64` or Candle on Linux / Windows / x86_64
+- `src/qwen3_asr.rs`, `src/sensevoice.rs`, `src/nn.rs`: Apple Silicon MLX backend (`cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))`)
+- `src/candle_backend/`: cross-platform pure-Rust Candle backend (Qwen3-ASR with per-window encoder attention, split-half RoPE, offset-aware causal mask, load-time `q8_0` + tied quantized embeddings; SenseVoice with vectorized K-tap depthwise FSMN; CPU default + optional `candle-cuda`)
+- `src/model_store.rs`, `src/paths.rs`, `src/text_common.rs`, `src/instance.rs`, `src/service.rs`: shared HF cache & verified resumable downloader, cross-platform paths, OS-level per-port locks & unified shutdown, and `systemd --user` / LaunchAgent / Windows Task Scheduler management
+- `deploy/sh.asgard.sottovoce.server.plist` & `deploy/sottovoce.service`: macOS LaunchAgent and Linux `systemd --user` templates
+- `windows/`: Windows 11 native PC client (.NET 10 LTS + WinUI 3 without WPF/WinForms, Win32 Layered Window + GDI+ capsule HUD, WASAPI capture, dedicated-thread `WH_KEYBOARD_LL`, `windows/scripts/{build,package,install}.ps1`)
 - `scripts/smoke.py`: smoke test
 - `app/`: macOS menu bar dictation app (Swift Package, packaged by `app/build.sh`), English UI with a zh-Hans localization in `app/Resources/`
 - `app/Sources/Sottovoce/LocalServer.swift`: runs the bundled server in "This Mac" mode; `Models.swift`: the model list and the downloader

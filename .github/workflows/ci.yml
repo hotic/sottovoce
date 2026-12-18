@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test and clippy (Candle CPU)
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets -- -D warnings
+      - name: Release build (Candle CPU)
+        run: cargo build --release --locked
+
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Metal toolchain
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test, clippy and build server (MLX)
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo build --release --locked
+      - name: Build macOS Swift app
+        run: |
+          cd app
+          swift build -c release
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test Rust server (Candle CPU)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked
+      - name: Clippy Rust server (Candle CPU)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: Build Rust server + Windows Core tests + WinUI 3 app
+        shell: pwsh
+        run: |
+          cd windows
+          .\scripts\build.ps1 -Configuration Release
+      - name: Publish self-contained Windows bundle
+        shell: pwsh
+        run: |
+          cd windows
+          .\scripts\package.ps1 -SkipTests -SkipServer
