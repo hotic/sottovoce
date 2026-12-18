@@ -1,0 +1,33 @@
+# Sottovoce local speech recognition server as a per-user systemd service (Linux).
+#
+# Quick install (writes and enables this unit automatically):
+#   sottovoce service install --host 127.0.0.1 --port 8008
+#
+# Manual install:
+#   mkdir -p ~/.config/systemd/user ~/.config/sottovoce
+#   cp deploy/sottovoce.service ~/.config/systemd/user/sottovoce.service
+#   # Edit ExecStart path if sottovoce is installed outside ~/.local/bin
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now sottovoce.service
+#
+# Optional: keep running after logout or at boot (without logging in):
+#   sudo loginctl enable-linger "$USER"
+#
+# Optional LAN / Tailscale sharing:
+#   Put SOTTOVOCE_TOKEN=<random> in ~/.config/sottovoce/server.env (chmod 600)
+#   and change --host below to 0.0.0.0. Requests from loopback never need the token.
+
+[Unit]
+Description=Sottovoce local speech recognition server
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=SOTTOVOCE_MANAGED_BY=service
+EnvironmentFile=-%h/.config/sottovoce/server.env
+ExecStart=%h/.local/bin/sottovoce serve --host 127.0.0.1 --port 8008 --device auto
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
