@@ -329,8 +329,8 @@ internal sealed class DictationCoordinator : IDisposable
         bool willPolishLocal = _prefs.ShouldPolishLocally(capture.TotalSeconds);
         bool willPolishRemote = !willPolishLocal && _prefs.SmartSummaryRemoteActive;
         bool willPolish = willPolishLocal || willPolishRemote;
-        PolishEndpointConfig mainPolishCfg = _prefs.MainPolishConfig();
-        PolishEndpointConfig fastPolishCfg = _prefs.FastPolishConfig();
+        PolishGatewayConfig mainPolishCfg = _prefs.MainPolishConfig();
+        PolishGatewayConfig? fastPolishCfg = _prefs.FastPolishConfig();
         bool fastRequireLoaded = _prefs.SmartSummaryFastRequireLoaded;
         PunctuationMode punctMode = _prefs.Punctuation;
         bool keepOnClipboard = _prefs.CopyToClipboard;
@@ -380,8 +380,8 @@ internal sealed class DictationCoordinator : IDisposable
         string token,
         bool polishLocal,
         bool polishRemote,
-        PolishEndpointConfig mainPolishCfg,
-        PolishEndpointConfig fastPolishCfg,
+        PolishGatewayConfig mainPolishCfg,
+        PolishGatewayConfig? fastPolishCfg,
         bool fastRequireLoaded,
         PunctuationMode punctMode,
         bool keepOnClipboard,
