@@ -89,7 +89,7 @@ public sealed partial class WelcomeWindow : Window
             bool hasLocal = LocalModelCache.IsComplete(_prefs.Model);
             if (!_prefs.Onboarded && !hasLocal && string.IsNullOrWhiteSpace(_prefs.RemoteUrl))
             {
-                ModeRadio.SelectedIndex = _prefs.Connection == ConnectionMode.Remote ? 0 : 1;
+                ModeRadio.SelectedIndex = 0;
             }
             else
             {

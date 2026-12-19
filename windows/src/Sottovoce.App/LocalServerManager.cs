@@ -53,7 +53,6 @@ internal sealed class LocalServerManager : IDisposable
     private bool _stoppingOwnProcess;
     private readonly List<DateTimeOffset> _recentCrashes = [];
 
-    private Process? _downloadProcess;
     private CancellationTokenSource? _downloadCts;
     private Task? _downloadTask;
     private string? _downloadError;
@@ -404,7 +403,6 @@ internal sealed class LocalServerManager : IDisposable
                 {
                     if (_disposed || !ReferenceEquals(_downloadCts, cts)) return;
                     _downloadCts = null;
-                    _downloadProcess = null;
                     _downloadError = null;
                     if (_prefs.Connection == ConnectionMode.Local)
                     {
@@ -418,7 +416,6 @@ internal sealed class LocalServerManager : IDisposable
                 _queue.TryEnqueue(() =>
                 {
                     if (ReferenceEquals(_downloadCts, cts)) _downloadCts = null;
-                    _downloadProcess = null;
                 });
             }
             catch (Exception ex)
@@ -427,7 +424,6 @@ internal sealed class LocalServerManager : IDisposable
                 {
                     if (_disposed || !ReferenceEquals(_downloadCts, cts)) return;
                     _downloadCts = null;
-                    _downloadProcess = null;
                     _downloadError = ex.Message;
                     Publish(new LocalServerSnapshot(LocalServerStateKind.DownloadFailed, false, Error: ex.Message));
                 });
@@ -455,7 +451,6 @@ internal sealed class LocalServerManager : IDisposable
         psi.ArgumentList.Add("--json-progress");
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start model downloader");
-        _downloadProcess = proc;
         using var reg = ct.Register(() =>
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
@@ -521,7 +516,6 @@ internal sealed class LocalServerManager : IDisposable
             // Do not dispose `cts` here: the background task disposes it in its finally block.
             try { cts.Cancel(); } catch { }
         }
-        _downloadProcess = null;
     }
 
     private void LaunchServer(LaunchConfig cfg)

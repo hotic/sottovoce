@@ -90,7 +90,7 @@ public partial class App : Application
             _coordinator = new DictationCoordinator(_prefs, _transcriber, _polisher, _recorder, _hud, _localServer);
             _hotkeys = new HotkeyMonitor(_sink);
             _hotkeys.SetTrigger(_prefs.TriggerKey);
-            _hotkeys.KeyEvent += evt => _coordinator.HandleHotkey(evt);
+            _hotkeys.KeyEvent += evt => _coordinator?.HandleHotkey(evt);
 
             _localServer.StateChanged += _ => UpdateTrayTooltip();
             _coordinator.LastTextChanged += _ => _settings?.RefreshLastText();
