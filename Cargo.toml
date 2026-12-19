@@ -1,6 +1,6 @@
 [package]
 name = "sottovoce"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Always-on local speech recognition server (Qwen3-ASR on MLX / Candle) with an OpenAI-compatible API"
 publish = false

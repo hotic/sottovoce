@@ -146,7 +146,7 @@ private struct WelcomeView: View {
 
     @AppStorage(Pref.model) private var model = SpeechModel.accurate.rawValue
     @AppStorage(Pref.livePreview) private var livePreview = true
-    @AppStorage(Pref.triggerKey) private var triggerKey = TriggerKey.rightOption.rawValue
+    @AppStorage(Pref.triggerKey) private var triggerKey = TriggerShortcut.defaultShortcut.rawValue
     @State private var accessibility = AXIsProcessTrusted()
     @State private var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
     @State private var remote: Transcriber.Status?
@@ -346,7 +346,7 @@ private struct WelcomeView: View {
     }
 
     private var tryStep: some View {
-        let trigger = TriggerKey(rawValue: triggerKey)?.title ?? TriggerKey.rightOption.title
+        let trigger = TriggerShortcut.decode(triggerKey).title
         return StepCard(number: 4, status: tried ? .done : (ready ? .active : .waiting), title: "Try it",
                         detail: tried ? String(localized: "That's it. It works the same in any app.")
                                       : String(localized: "Click the box, hold \(trigger), say something, let go")) {

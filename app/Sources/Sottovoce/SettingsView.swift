@@ -14,7 +14,7 @@ struct SettingsView: View {
     @ObservedObject var server: LocalServer
     @ObservedObject var updater: Updater
 
-    @AppStorage(Pref.triggerKey) private var triggerKey = TriggerKey.rightOption.rawValue
+    @AppStorage(Pref.triggerKey) private var triggerKey = TriggerShortcut.defaultShortcut.rawValue
     @AppStorage(Pref.tapToToggle) private var tapToToggle = false
     @AppStorage(Pref.microphoneUID) private var microphoneUID = ""
     @AppStorage(Pref.punctuation) private var punctuation = PunctuationMode.dropTrailing.rawValue
@@ -57,6 +57,9 @@ struct SettingsView: View {
     @State private var remotePolish: TextPolisher.RemoteStatusResult?
     @State private var remoteTest: PolishTestState = .idle
     @State private var remoteTestTask: Task<Void, Never>?
+    @State private var capturingShortcut = false
+    @State private var capturePreview: String?
+    @State private var captureNotice: String?
 
     private let poll = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -91,14 +94,19 @@ struct SettingsView: View {
             await refresh()
         }
         .onDisappear {
+            stopShortcutCapture()
             polishTestTask?.cancel()
             fastTestTask?.cancel()
             remoteTestTask?.cancel()
         }
         .onChange(of: tab) { _, next in
+            if next != .hotkey { stopShortcutCapture() }
             if next == .polish && smartSummaryMode == PolishMode.remote.rawValue {
                 Task { await refreshRemotePolish() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            stopShortcutCapture()
         }
         .onReceive(poll) { _ in Task { await refresh() } }
     }
@@ -145,20 +153,128 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var hotkeyPage: some View {
+        let current = TriggerShortcut.decode(triggerKey)
         Section {
-            Picker(selection: $triggerKey) {
-                ForEach(TriggerKey.allCases) { Text($0.title).tag($0.rawValue) }
-            } label: {
-                Text("Hold to talk")
-                Text("Hold to dictate, release to finish").lineLimit(1)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Hold to talk")
+                    Text("Click to record a key or combination")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button {
+                        if capturingShortcut {
+                            stopShortcutCapture()
+                        } else {
+                            startShortcutCapture()
+                        }
+                    } label: {
+                        Text(shortcutRecorderLabel(current: current))
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .frame(minWidth: 112)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(capturingShortcut ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(capturingShortcut ? Color.accentColor : Color.primary.opacity(0.16),
+                                                  lineWidth: capturingShortcut ? 1.5 : 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    if capturingShortcut {
+                        Button {
+                            stopShortcutCapture()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Cancel"))
+                    } else if current != .defaultShortcut {
+                        Button {
+                            triggerKey = TriggerShortcut.defaultShortcut.rawValue
+                            captureNotice = nil
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Reset to Right ⌥"))
+                    }
+                }
             }
             Toggle(isOn: $tapToToggle) {
                 Text("Tap for hands-free")
                 Text("Tap to start, tap again to finish, Esc to cancel").lineLimit(1)
             }
         } footer: {
-            footnote(String(localized: "Pressing another key while holding cancels, as it's likely a shortcut"))
+            if let notice = captureNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if capturingShortcut {
+                footnote(String(localized: "Press a modifier key, a function key (such as F5), or a key combination. Press Esc to cancel."))
+            } else if current.isModifierOnly {
+                footnote(String(localized: "Pressing another key while holding cancels, as it's likely a shortcut"))
+            } else if current.isDictationKey {
+                footnote(String(localized: "Takes over the F5 Dictation key so macOS Dictation won't open"))
+            } else {
+                footnote(String(localized: "Intercepted globally while active so the frontmost app won't receive it"))
+            }
         }
+    }
+
+    private func shortcutRecorderLabel(current: TriggerShortcut) -> String {
+        guard capturingShortcut else { return current.title }
+        if let preview = capturePreview, !preview.isEmpty {
+            return "\(preview)…"
+        }
+        return String(localized: "Press shortcut…")
+    }
+
+    private func startShortcutCapture() {
+        captureNotice = nil
+        capturePreview = nil
+        let started = controller.beginShortcutCapture(
+            onPreview: { preview in
+                capturePreview = preview
+                if preview != nil { captureNotice = nil }
+            },
+            onReject: { message in
+                captureNotice = message
+            },
+            onFinish: { result in
+                capturingShortcut = false
+                capturePreview = nil
+                if case .captured(let shortcut) = result {
+                    triggerKey = shortcut.rawValue
+                    captureNotice = nil
+                }
+            }
+        )
+        if started {
+            capturingShortcut = true
+        } else {
+            captureNotice = String(localized: "Grant Accessibility permission in General first to record shortcuts")
+        }
+    }
+
+    private func stopShortcutCapture() {
+        guard capturingShortcut else { return }
+        capturingShortcut = false
+        capturePreview = nil
+        controller.cancelShortcutCapture()
     }
 
     @ViewBuilder private var recordingPage: some View {
