@@ -33,7 +33,7 @@ internal sealed class HotkeyMonitor : IDisposable
     private uint _threadId;
     private IntPtr _hook;
 
-    private volatile int _triggerOption = (int)TriggerKeyOption.RightCtrl;
+    private int _triggerOption = (int)TriggerKeyOption.RightCtrl;
     private TriggerKeyOption _lastMode = TriggerKeyOption.RightCtrl;
     private bool _triggerHeld;
     private bool _lCtrlHeld;

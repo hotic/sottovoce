@@ -159,10 +159,10 @@ internal sealed class HudOverlay : IDisposable
             GdipGraphicsClear(graphics, 0x00000000);
 
             bool light = WindowInterop.IsLightTheme();
-            uint bgColor = light ? 0xEB_F6F6F8 : 0xEA_1E1E22;
-            uint borderColor = light ? 0x30_000000 : 0x33_FFFFFF;
-            uint fgColor = light ? 0xFF_1A1A1E : 0xFF_F5F5F7;
-            uint trackColor = light ? 0x26_000000 : 0x2E_FFFFFF;
+            uint bgColor = light ? 0xEB_F6F6F8u : 0xEA_1E1E22u;
+            uint borderColor = light ? 0x30_000000u : 0x33_FFFFFFu;
+            uint fgColor = light ? 0xFF_1A1A1Eu : 0xFF_F5F5F7u;
+            uint trackColor = light ? 0x26_000000u : 0x2E_FFFFFFu;
             uint accentColor = _state.Kind == HudStateKind.Failed ? 0xFF_F59E0B
                 : _state.Kind == HudStateKind.Polishing ? 0xFF_60A5FA
                 : _state.Kind == HudStateKind.Done ? 0xFF_22C55E
