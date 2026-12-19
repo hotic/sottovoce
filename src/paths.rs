@@ -136,7 +136,7 @@ pub fn default_ffmpeg_path() -> PathBuf {
                 }
             }
         }
-        return PathBuf::from("ffmpeg.exe");
+        PathBuf::from("ffmpeg.exe")
     }
     #[cfg(not(windows))]
     {
