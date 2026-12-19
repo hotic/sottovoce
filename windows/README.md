@@ -1,6 +1,10 @@
 # Sottovoce for Windows
 
-Native Windows 11 desktop dictation app built with **.NET 10 (LTS) + WinUI 3** (unpackaged, self-contained, zero WPF/WinForms dependency) and a Win32 Layered Window + GDI+ floating capsule HUD.
+Native Windows 10 2004+ / Windows 11 (x64) desktop dictation app built with **.NET 10 (LTS) + WinUI 3** (unpackaged, self-contained, zero WPF/WinForms dependency) and a Win32 Layered Window + GDI+ floating capsule HUD.
+
+## Install from Releases
+
+Download `Sottovoce-<version>-win-x64.zip` from [GitHub Releases](https://github.com/hotic/sottovoce/releases/latest), extract it, and run `.\install.ps1` (installs to `%LOCALAPPDATA%\Programs\Sottovoce` with a Start Menu shortcut) or launch `Sottovoce.exe` directly.
 
 ## Modes
 
@@ -24,4 +28,4 @@ cd windows
 
 ## Footprint notes
 
-Unlike `Paste Local` (~290 MB unzipped / ~108 MB zip because its core enabled `<UseWPF>true</UseWPF>`), Sottovoce excludes WPF, WinForms, and unused Windows App SDK AI/ML/Search/Widgets sub-packages (`ExcludeAssets="all"`). Exact published size should be measured on Windows with `package.ps1`.
+To keep the self-contained Windows bundle lean, Sottovoce avoids WPF and WinForms entirely and excludes unused Windows App SDK AI, ML, Search, and Widgets sub-packages (`ExcludeAssets="all"`). Exact published size is reported at the end of `.\scripts\package.ps1`.

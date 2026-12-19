@@ -92,7 +92,7 @@ If `AGENTS.local.md` exists (it is gitignored), read it too: it describes the ma
 - Code comments, documentation, and commit messages are in English; commits follow Conventional Commits
 - Write commits and docs impersonally; when a person must be named, use their role
 - There is one model instance; the API's `model` field exists for compatibility and does not route (except `preview`)
-- Not implemented yet: request priority (dictation ahead of batch jobs), a Windows client
+- Not implemented yet: request priority (dictation ahead of batch jobs)
 
 ## Releasing
 
