@@ -57,19 +57,28 @@ internal static class TextInserter
             {
                 if (OpenClipboard(owner))
                 {
+                    bool written = false;
                     try
                     {
-                        if (!EmptyClipboard()) return false;
-                        if (SetClipboardData(CF_UNICODETEXT, hMem) == IntPtr.Zero) return false;
-                        transferredToSystem = true;
-                        // Capture the sequence number INSIDE the same clipboard lock so no concurrent writer can interleave.
-                        seqAfterWrite = GetClipboardSequenceNumber();
-                        return true;
+                        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, hMem) != IntPtr.Zero)
+                        {
+                            transferredToSystem = true;
+                            written = true;
+                        }
                     }
                     finally
                     {
                         CloseClipboard();
                     }
+
+                    if (written)
+                    {
+                        // Read after CloseClipboard(): Windows synchronously synthesizes compatible formats
+                        // (CF_LOCALE / CF_TEXT / CF_OEMTEXT) on close, advancing the sequence number.
+                        seqAfterWrite = GetClipboardSequenceNumber();
+                        return true;
+                    }
+                    return false;
                 }
                 Thread.Sleep(15);
             }
@@ -157,31 +166,50 @@ internal static class TextInserter
         }
 
         // Conservative best-effort restore when "Keep on clipboard" is disabled: wait 500ms so slow apps
-        // consume Ctrl+V, then verify BOTH sequence number and owner atomically inside OpenClipboard.
+        // consume Ctrl+V, then verify BOTH sequence number and owner atomically on the UI thread that owns `owner`.
         if (!keepOnClipboard && priorText != null)
         {
             IntPtr owner = _clipboardOwner;
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(500).ConfigureAwait(false);
-                TryRestoreIfUnchanged(priorText, writtenSeq, owner);
-            });
+            _ = RestoreAfterDelayAsync(priorText, writtenSeq, owner);
         }
         return InsertOutcome.Pasted;
     }
 
-    private static void TryRestoreIfUnchanged(string priorText, uint expectedSeq, IntPtr owner)
+    private static async Task RestoreAfterDelayAsync(string priorText, uint expectedSeq, IntPtr owner)
     {
-        if (owner == IntPtr.Zero || GetClipboardSequenceNumber() != expectedSeq) return;
+        try
+        {
+            // Keep the caller's SynchronizationContext so OpenClipboard/EmptyClipboard run on `owner`'s thread,
+            // avoiding cross-thread WM_DESTROYCLIPBOARD issues and serializing with subsequent dictations.
+            await Task.Delay(500);
+            if (owner == IntPtr.Zero || owner != _clipboardOwner || GetClipboardSequenceNumber() != expectedSeq)
+            {
+                return;
+            }
+
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                if (TryRestoreIfUnchanged(priorText, expectedSeq, owner)) return;
+                if (owner != _clipboardOwner || GetClipboardSequenceNumber() != expectedSeq) return;
+                await Task.Delay(20);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Returns true if restored or no longer owned/unchanged; returns false only when OpenClipboard was busy.</summary>
+    private static bool TryRestoreIfUnchanged(string priorText, uint expectedSeq, IntPtr owner)
+    {
+        if (owner == IntPtr.Zero || GetClipboardSequenceNumber() != expectedSeq) return true;
         char[] chars = priorText.ToCharArray();
         int bytes = (chars.Length + 1) * sizeof(char);
         IntPtr hMem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes);
-        if (hMem == IntPtr.Zero) return;
+        if (hMem == IntPtr.Zero) return true;
         bool transferred = false;
         try
         {
             IntPtr ptr = GlobalLock(hMem);
-            if (ptr == IntPtr.Zero) return;
+            if (ptr == IntPtr.Zero) return true;
             try
             {
                 Marshal.Copy(chars, 0, ptr, chars.Length);
@@ -189,13 +217,14 @@ internal static class TextInserter
             }
             finally { GlobalUnlock(hMem); }
 
-            if (!OpenClipboard(owner)) return;
+            if (!OpenClipboard(owner)) return false;
             try
             {
                 // Verify atomically under the clipboard lock that nobody else touched the clipboard.
-                if (GetClipboardSequenceNumber() != expectedSeq || GetClipboardOwner() != owner) return;
-                if (!EmptyClipboard()) return;
+                if (GetClipboardSequenceNumber() != expectedSeq || GetClipboardOwner() != owner) return true;
+                if (!EmptyClipboard()) return true;
                 if (SetClipboardData(CF_UNICODETEXT, hMem) != IntPtr.Zero) transferred = true;
+                return true;
             }
             finally { CloseClipboard(); }
         }
