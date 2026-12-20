@@ -86,6 +86,74 @@ public static class DictationHelpers
     }
 
     /// <summary>
+    /// Normalize live preview draft text for the 2-line floating HUD: collapse line breaks and extra spaces,
+    /// and keep the most recent tail prefixed with `…` when it exceeds `maxColumns` display columns
+    /// (counting non-ASCII characters as 2 columns and never splitting Unicode scalar values).
+    /// </summary>
+    public static string FormatLivePreview(string text, int maxColumns = 84)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        bool prevSpace = false;
+        foreach (char ch in text.Trim())
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                prevSpace = false;
+            }
+        }
+
+        string normalized = sb.ToString();
+        int budget = Math.Max(4, maxColumns);
+        int totalCols = 0;
+        var runes = new List<System.Text.Rune>(normalized.Length);
+        foreach (System.Text.Rune rune in normalized.EnumerateRunes())
+        {
+            runes.Add(rune);
+            totalCols += rune.Value <= 0x7F ? 1 : 2;
+        }
+        if (totalCols <= budget)
+        {
+            return normalized;
+        }
+
+        // Reserve 2 columns for the leading ellipsis so the latest spoken words always remain visible.
+        int tailBudget = budget - 2;
+        int acc = 0;
+        int startIdx = runes.Count;
+        for (int i = runes.Count - 1; i >= 0; i--)
+        {
+            int w = runes[i].Value <= 0x7F ? 1 : 2;
+            if (acc + w > tailBudget)
+            {
+                break;
+            }
+            acc += w;
+            startIdx = i;
+        }
+
+        var tail = new System.Text.StringBuilder();
+        for (int i = startIdx; i < runes.Count; i++)
+        {
+            tail.Append(runes[i].ToString());
+        }
+        return "…" + tail.ToString().TrimStart();
+    }
+
+    /// <summary>
     /// Asymptotic continuous progress bar fraction shared across transcription and smart summary handoff.
     /// </summary>
     public static double ProgressFraction(DateTimeOffset started, double expectedSeconds, double from, double ceiling, DateTimeOffset now)

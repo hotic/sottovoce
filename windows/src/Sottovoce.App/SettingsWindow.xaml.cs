@@ -13,6 +13,7 @@ public sealed partial class SettingsWindow : Window
     private readonly DictationCoordinator _coordinator;
     private readonly Action<bool> _onSettingsChanged;
     private readonly List<AudioInputDevice> _devices = [];
+    private ServiceCheckResult? _lastServiceCheck;
     private bool _loading;
 
     internal SettingsWindow(
@@ -88,6 +89,10 @@ public sealed partial class SettingsWindow : Window
 
         MicLabel.Text = Strings.T("Microphone", "麦克风");
         MicDesc.Text = Strings.T("Input device used for dictation", "用于语音输入的默认麦克风");
+        LivePreviewLabel.Text = Strings.T("Live preview", "实时预览");
+        LivePreviewDesc.Text = Strings.T(
+            "Show live draft text in the HUD while speaking using the fast SenseVoice model",
+            "说话时用快速 SenseVoice 模型在浮窗里实时出字");
         PunctLabel.Text = Strings.T("Punctuation", "标点设置");
         PunctDesc.Text = Strings.T("Applied when Smart Summary is off or skipped", "关闭或跳过智能总结时生效");
         ClipboardLabel.Text = Strings.T("Keep result on clipboard", "识别结果留在剪贴板");
@@ -132,6 +137,7 @@ public sealed partial class SettingsWindow : Window
                 MicCombo.Items.Add(new ComboBoxItem { Content = d.Name, Tag = d.Id });
             }
             SelectByTag(MicCombo, _prefs.MicrophoneId);
+            LivePreviewToggle.IsOn = _prefs.LivePreview;
 
             PunctCombo.Items.Clear();
             foreach (PunctuationMode mode in Enum.GetValues<PunctuationMode>())
@@ -228,6 +234,7 @@ public sealed partial class SettingsWindow : Window
             ShareAddressesText.Text = Strings.T($"Addresses: {addrList}", $"共享地址：{addrList}");
             ShareTokenText.Text = Strings.T($"Token: {_prefs.EnsureShareToken()}", $"共享令牌：{_prefs.EnsureShareToken()}");
         }
+        UpdateLivePreviewNote();
     }
 
     private void OnLocalServerStateChanged(LocalServerSnapshot snap)
@@ -247,9 +254,10 @@ public sealed partial class SettingsWindow : Window
         switch (snap.Kind)
         {
             case LocalServerStateKind.NeedsDownload:
+                bool includePreview = _prefs.LivePreview || _prefs.ShareServer;
                 LocalStateDetail.Text = Strings.T(
-                    $"Model not downloaded yet ({SpeechModels.ApproximateSize(_prefs.Model, false)}). Stored in {LocalModelCache.RootDir()}",
-                    $"尚未下载模型（约 {SpeechModels.ApproximateSize(_prefs.Model, false)}），缓存目录：{LocalModelCache.RootDir()}");
+                    $"Model not downloaded yet ({SpeechModels.ApproximateSize(_prefs.Model, includePreview)}). Stored in {LocalModelCache.RootDir()}",
+                    $"尚未下载模型（约 {SpeechModels.ApproximateSize(_prefs.Model, includePreview)}），缓存目录：{LocalModelCache.RootDir()}");
                 LocalActionButton.Content = Strings.T("Download", "下载模型");
                 LocalActionButton.Visibility = Visibility.Visible;
                 break;
@@ -297,6 +305,52 @@ public sealed partial class SettingsWindow : Window
                 LocalStateDetail.Text = Strings.T("Inactive in Remote mode", "远程模式下未启用本机服务");
                 break;
         }
+        UpdateLivePreviewNote();
+    }
+
+    private void UpdateLivePreviewNote()
+    {
+        if (!_prefs.LivePreview)
+        {
+            LivePreviewNote.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string? note = null;
+        if (_prefs.Connection == ConnectionMode.Remote)
+        {
+            if (_lastServiceCheck is { Kind: ServiceStatusKind.Ready, HasPreview: false })
+            {
+                note = Strings.T(
+                    "The remote server has no preview model loaded. Start it with SenseVoiceSmall to enable live preview.",
+                    "远程服务端未加载预览模型，实时预览暂不可用（请在服务端启用 SenseVoiceSmall）。");
+            }
+        }
+        else
+        {
+            var snap = _localServer.Snapshot;
+            if (snap.Kind == LocalServerStateKind.External && !snap.HasPreview)
+            {
+                note = Strings.T(
+                    "The external server on this port has no preview model loaded.",
+                    "当前端口上的外部服务端未加载预览模型。");
+            }
+            else if (snap.Kind == LocalServerStateKind.Downloading)
+            {
+                note = Strings.T(
+                    "Downloading SenseVoiceSmall (~0.9 GB) for live preview…",
+                    "正在下载实时预览模型 SenseVoiceSmall（约 0.9 GB）…");
+            }
+            else if (!LocalModelCache.IsComplete(SpeechModels.Preview))
+            {
+                note = Strings.T(
+                    "Requires SenseVoiceSmall (~0.9 GB). Go to Settings › Server to download it.",
+                    "需要额外下载 SenseVoiceSmall（约 0.9 GB），可在「设置 › 服务」中下载。");
+            }
+        }
+
+        LivePreviewNote.Text = note ?? "";
+        LivePreviewNote.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private async Task RefreshServiceStatusAsync()
@@ -304,19 +358,26 @@ public sealed partial class SettingsWindow : Window
         string url = _prefs.EffectiveServerUrl;
         if (string.IsNullOrWhiteSpace(url))
         {
+            _lastServiceCheck = null;
             ServiceStatusDetail.Text = Strings.T("No server address set", "尚未配置服务地址");
+            UpdateLivePreviewNote();
             return;
         }
         ServiceStatusDetail.Text = Strings.T("Checking…", "检测中…");
         ServiceCheckResult res = await _transcriber.CheckAsync(url, _prefs.EffectiveToken);
+        _lastServiceCheck = res;
+        string previewSuffix = res.HasPreview
+            ? Strings.T(" · preview ready", " · 支持实时预览")
+            : "";
         ServiceStatusDetail.Text = res.Kind switch
         {
             ServiceStatusKind.Ready => Strings.T(
-                $"Connected · {url} · {res.ModelId ?? "ready"}" + (res.Backend != null ? $" ({res.Backend}/{res.Device})" : ""),
-                $"已连接 · {url} · {res.ModelId ?? "就绪"}" + (res.Backend != null ? $"（{res.Backend}/{res.Device}）" : "")),
+                $"Connected · {url} · {res.ModelId ?? "ready"}" + (res.Backend != null ? $" ({res.Backend}/{res.Device})" : "") + previewSuffix,
+                $"已连接 · {url} · {res.ModelId ?? "就绪"}" + (res.Backend != null ? $"（{res.Backend}/{res.Device}）" : "") + previewSuffix),
             ServiceStatusKind.Unauthorized => Strings.T($"Invalid bearer token for {url}", $"令牌无效：{url}"),
             _ => Strings.T($"Cannot reach {url}", $"无法连接到 {url}"),
         };
+        UpdateLivePreviewNote();
     }
 
     private void Nav_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -373,6 +434,15 @@ public sealed partial class SettingsWindow : Window
         if (_loading || MicCombo.SelectedItem is not ComboBoxItem { Tag: string id }) return;
         _prefs.MicrophoneId = id;
         _onSettingsChanged(false);
+    }
+
+    private void LivePreviewToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        _prefs.LivePreview = LivePreviewToggle.IsOn;
+        _onSettingsChanged(false);
+        UpdateLivePreviewNote();
+        RenderLocalServerSnapshot(_localServer.Snapshot);
     }
 
     private void PunctCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

@@ -136,6 +136,19 @@
                             </Border>
 
                             <Border Style="{StaticResource FluentCard}">
+                                <StackPanel Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock x:Name="LivePreviewLabel" Text="Live preview" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                            <TextBlock x:Name="LivePreviewDesc" Text="Show live draft text in the HUD while speaking using the fast SenseVoice model" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="LivePreviewToggle" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" Toggled="LivePreviewToggle_Toggled" />
+                                    </Grid>
+                                    <TextBlock x:Name="LivePreviewNote" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Visibility="Collapsed" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Style="{StaticResource FluentCard}">
                                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                                     <StackPanel Spacing="2">
                                         <TextBlock x:Name="PunctLabel" Text="Punctuation" Style="{StaticResource BodyStrongTextBlockStyle}" />

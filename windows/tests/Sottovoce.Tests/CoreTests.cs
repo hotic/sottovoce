@@ -125,6 +125,11 @@ public sealed class CoreTests
         Assert.Equal("你好世界", DictationHelpers.JoinSegments(["你好", "世界"]));
         Assert.Equal("hello world", DictationHelpers.JoinSegments(["hello", "world"]));
         Assert.Equal("测试API接口", DictationHelpers.JoinSegments(["测试", "API", "接口"]));
+
+        Assert.Equal("hello world", DictationHelpers.FormatLivePreview("  hello\r\n\tworld  ", maxColumns: 20));
+        string trimmed = DictationHelpers.FormatLivePreview("一二三四五六七八九十", maxColumns: 10);
+        Assert.StartsWith("…", trimmed);
+        Assert.EndsWith("七八九十", trimmed);
     }
 
     [Fact]

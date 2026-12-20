@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
+using Sottovoce.Core;
 using static Sottovoce.App.Native;
 
 namespace Sottovoce.App;
@@ -21,7 +22,8 @@ internal sealed record HudSnapshot(
     bool MicReady = false,
     float[]? Levels = null,
     double Progress = 0,
-    string? Message = null);
+    string? Message = null,
+    string? PreviewText = null);
 
 /// <summary>
 /// Translucent floating dictation capsule centered near the bottom of the cursor's monitor.
@@ -35,6 +37,9 @@ internal sealed class HudOverlay : IDisposable
     private const double CapsuleWidthDip = 184;
     private const double CapsuleHeightDip = 44;
     private const double MessageWidthDip = 260;
+    private const double PreviewWidthDip = 380;
+    private const double PreviewHeightDip = 88;
+    private const float PreviewCornerRadiusDip = 16f;
     private const int MarginDip = 24;
     private const int BarCount = 16;
 
@@ -124,9 +129,14 @@ internal sealed class HudOverlay : IDisposable
         float scale = dpi / 96f;
 
         bool isMessage = _state.Kind is HudStateKind.Notice or HudStateKind.Failed;
-        double dipW = isMessage ? MessageWidthDip : CapsuleWidthDip;
+        string previewDisplay = _state.Kind == HudStateKind.Recording
+            ? DictationHelpers.FormatLivePreview(_state.PreviewText ?? "")
+            : "";
+        bool hasPreview = previewDisplay.Length > 0;
+        double dipW = hasPreview ? PreviewWidthDip : isMessage ? MessageWidthDip : CapsuleWidthDip;
+        double dipH = hasPreview ? PreviewHeightDip : CapsuleHeightDip;
         int pxW = Math.Max(1, (int)Math.Ceiling(dipW * scale));
-        int pxH = Math.Max(1, (int)Math.Ceiling(CapsuleHeightDip * scale));
+        int pxH = Math.Max(1, (int)Math.Ceiling(dipH * scale));
         int x = mi.rcWork.Left + (mi.rcWork.Right - mi.rcWork.Left - pxW) / 2;
         int y = mi.rcWork.Bottom - pxH - (int)(MarginDip * scale);
 
@@ -162,35 +172,80 @@ internal sealed class HudOverlay : IDisposable
             uint bgColor = light ? 0xEB_F6F6F8u : 0xEA_1E1E22u;
             uint borderColor = light ? 0x30_000000u : 0x33_FFFFFFu;
             uint fgColor = light ? 0xFF_1A1A1Eu : 0xFF_F5F5F7u;
+            uint mutedFgColor = light ? 0x99_1A1A1Eu : 0x99_F5F5F7u;
             uint trackColor = light ? 0x26_000000u : 0x2E_FFFFFFu;
             uint accentColor = _state.Kind == HudStateKind.Failed ? 0xFF_F59E0B
                 : _state.Kind == HudStateKind.Polishing ? 0xFF_60A5FA
                 : _state.Kind == HudStateKind.Done ? 0xFF_22C55E
                 : fgColor;
 
-            // Capsule background + 1px hairline border
-            DrawCapsule(graphics, 0.5f, 0.5f, pxW - 1f, pxH - 1f, bgColor, borderColor, scale);
-
-            // Left status badge dot / glyph
-            float padX = 16f * scale;
-            float centerY = pxH / 2f;
-            DrawStatusIcon(graphics, padX, centerY, scale, accentColor, _state.Kind);
-
-            float contentLeft = padX + 22f * scale;
-            float contentW = pxW - contentLeft - 16f * scale;
-
-            if (_state.Kind == HudStateKind.Recording)
+            // Background pill or expanded live-preview card + 1px hairline border
+            if (hasPreview)
             {
-                DrawWaveform(graphics, contentLeft, centerY, contentW, scale, fgColor);
+                DrawRoundedRect(graphics, 0.5f, 0.5f, pxW - 1f, pxH - 1f, PreviewCornerRadiusDip * scale, bgColor, borderColor, scale);
+
+                float padX = 16f * scale;
+                DrawTextBox(
+                    graphics,
+                    previewDisplay,
+                    padX,
+                    10f * scale,
+                    pxW - padX * 2f,
+                    40f * scale,
+                    13f * scale,
+                    align: 0,
+                    lineAlign: 1,
+                    noWrap: false,
+                    fgColor);
+
+                float bottomCenterY = 68f * scale;
+                DrawStatusIcon(graphics, padX, bottomCenterY, scale, accentColor, _state.Kind);
+                float waveLeft = padX + 22f * scale;
+                float waveW = 140f * scale;
+                DrawWaveform(graphics, waveLeft, bottomCenterY, waveW, scale, fgColor);
+
+                string caption = _state.HandsFree
+                    ? Strings.T("Esc to cancel", "Esc 取消")
+                    : Strings.T("Live preview", "实时预览");
+                float capLeft = waveLeft + waveW + 12f * scale;
+                DrawTextBox(
+                    graphics,
+                    caption,
+                    capLeft,
+                    54f * scale,
+                    pxW - capLeft - padX,
+                    28f * scale,
+                    11.5f * scale,
+                    align: 2,
+                    lineAlign: 1,
+                    noWrap: true,
+                    mutedFgColor);
             }
-            else if (_state.Kind is HudStateKind.Transcribing or HudStateKind.Polishing or HudStateKind.Done)
+            else
             {
-                double frac = _state.Kind == HudStateKind.Done ? 1.0 : Math.Clamp(_state.Progress, 0.06, 0.96);
-                DrawProgressBar(graphics, contentLeft, centerY, contentW, scale, trackColor, accentColor, (float)frac);
-            }
-            else if (!string.IsNullOrWhiteSpace(_state.Message))
-            {
-                DrawMessage(graphics, _state.Message!, contentLeft, pxH, contentW, scale, fgColor);
+                DrawCapsule(graphics, 0.5f, 0.5f, pxW - 1f, pxH - 1f, bgColor, borderColor, scale);
+
+                // Left status badge dot / glyph
+                float padX = 16f * scale;
+                float centerY = pxH / 2f;
+                DrawStatusIcon(graphics, padX, centerY, scale, accentColor, _state.Kind);
+
+                float contentLeft = padX + 22f * scale;
+                float contentW = pxW - contentLeft - 16f * scale;
+
+                if (_state.Kind == HudStateKind.Recording)
+                {
+                    DrawWaveform(graphics, contentLeft, centerY, contentW, scale, fgColor);
+                }
+                else if (_state.Kind is HudStateKind.Transcribing or HudStateKind.Polishing or HudStateKind.Done)
+                {
+                    double frac = _state.Kind == HudStateKind.Done ? 1.0 : Math.Clamp(_state.Progress, 0.06, 0.96);
+                    DrawProgressBar(graphics, contentLeft, centerY, contentW, scale, trackColor, accentColor, (float)frac);
+                }
+                else if (!string.IsNullOrWhiteSpace(_state.Message))
+                {
+                    DrawTextBox(graphics, _state.Message!, contentLeft, 0f, contentW, pxH, 12.5f * scale, align: 0, lineAlign: 1, noWrap: true, fgColor);
+                }
             }
 
             var dstPt = new POINT { X = x, Y = y };
@@ -215,6 +270,44 @@ internal sealed class HudOverlay : IDisposable
             if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
             if (memDc != IntPtr.Zero) DeleteDC(memDc);
             if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    private static void DrawRoundedRect(
+        IntPtr g,
+        float x,
+        float y,
+        float w,
+        float h,
+        float radius,
+        uint fill,
+        uint stroke,
+        float scale)
+    {
+        float d = Math.Min(Math.Min(w, h), radius * 2f);
+        if (GdipCreatePath(0, out IntPtr path) != 0) return;
+        try
+        {
+            GdipAddPathArc(path, x, y, d, d, 180, 90);
+            GdipAddPathArc(path, x + w - d, y, d, d, 270, 90);
+            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0, 90);
+            GdipAddPathArc(path, x, y + h - d, d, d, 90, 90);
+            GdipClosePathFigure(path);
+
+            if (GdipCreateSolidFill(fill, out IntPtr brush) == 0)
+            {
+                try { GdipFillPath(g, brush, path); }
+                finally { GdipDeleteBrush(brush); }
+            }
+            if (GdipCreatePen1(stroke, 1f * scale, 2 /* UnitPixel */, out IntPtr pen) == 0)
+            {
+                try { GdipDrawPath(g, pen, path); }
+                finally { GdipDeletePen(pen); }
+            }
+        }
+        finally
+        {
+            GdipDeletePath(path);
         }
     }
 
@@ -344,7 +437,18 @@ internal sealed class HudOverlay : IDisposable
         }
     }
 
-    private static void DrawMessage(IntPtr g, string text, float left, float height, float width, float scale, uint color)
+    private static void DrawTextBox(
+        IntPtr g,
+        string text,
+        float left,
+        float top,
+        float width,
+        float height,
+        float fontSizePx,
+        int align,
+        int lineAlign,
+        bool noWrap,
+        uint color)
     {
         if (GdipCreateFontFamilyFromName("Segoe UI Variable Text", IntPtr.Zero, out IntPtr family) != 0
             && GdipCreateFontFamilyFromName("Segoe UI", IntPtr.Zero, out family) != 0)
@@ -353,20 +457,21 @@ internal sealed class HudOverlay : IDisposable
         }
         try
         {
-            if (GdipCreateFont(family, 12.5f * scale, 0, 2 /* UnitPixel */, out IntPtr font) != 0) return;
+            if (GdipCreateFont(family, fontSizePx, 0, 2 /* UnitPixel */, out IntPtr font) != 0) return;
             try
             {
-                if (GdipCreateStringFormat(0, 0, out IntPtr fmt) != 0) return;
+                int formatFlags = noWrap ? 0x00001000 /* StringFormatFlagsNoWrap */ : 0;
+                if (GdipCreateStringFormat(formatFlags, 0, out IntPtr fmt) != 0) return;
                 try
                 {
-                    GdipSetStringFormatAlign(fmt, 0); // near
-                    GdipSetStringFormatLineAlign(fmt, 1); // center vertically
+                    GdipSetStringFormatAlign(fmt, align);
+                    GdipSetStringFormatLineAlign(fmt, lineAlign);
                     GdipSetStringFormatTrimming(fmt, 3); // ellipsis character
                     if (GdipCreateSolidFill(color, out IntPtr brush) == 0)
                     {
                         try
                         {
-                            var rect = new RectF { X = left, Y = 0, Width = width, Height = height };
+                            var rect = new RectF { X = left, Y = top, Width = width, Height = height };
                             GdipDrawString(g, text, text.Length, font, ref rect, fmt, brush);
                         }
                         finally { GdipDeleteBrush(brush); }

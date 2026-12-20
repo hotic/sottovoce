@@ -193,9 +193,10 @@ public sealed partial class WelcomeWindow : Window
         switch (snap.Kind)
         {
             case LocalServerStateKind.NeedsDownload:
+                bool includePreview = _prefs.LivePreview || _prefs.ShareServer;
                 DownloadBtn.Content = Strings.T(
-                    $"Download ({SpeechModels.ApproximateSize(_prefs.Model, false)})",
-                    $"下载模型（{SpeechModels.ApproximateSize(_prefs.Model, false)}）");
+                    $"Download ({SpeechModels.ApproximateSize(_prefs.Model, includePreview)})",
+                    $"下载模型（{SpeechModels.ApproximateSize(_prefs.Model, includePreview)}）");
                 WelcomeLocalStatus.Text = Strings.T("Ready to download.", "点击按钮开始下载模型。");
                 break;
 

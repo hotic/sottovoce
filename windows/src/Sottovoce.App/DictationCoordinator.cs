@@ -16,6 +16,13 @@ internal sealed class DictationCoordinator : IDisposable
     private const int BarCount = 16;
     private const double TapThresholdSeconds = 0.30;
     private const double WaveformIntervalSeconds = 0.096;
+    private const double PreviewWindowSeconds = 20.0;
+    private const int PreviewFirstDelayMs = 80;
+    private const int PreviewIntervalMs = 300;
+    private const double PreviewMinTotalSeconds = 0.32;
+    private const double PreviewMinDeltaSeconds = 0.25;
+    private const double SpeechMeanSquareThreshold = 0.001; // -30 dBFS
+    private const double SpeechNeededSeconds = 0.20;
 
     private readonly Preferences _prefs;
     private readonly Transcriber _transcriber;
@@ -36,10 +43,14 @@ internal sealed class DictationCoordinator : IDisposable
     private DateTimeOffset _pressedAt;
     private CancellationTokenSource? _sessionCts;
     private CancellationTokenSource? _micTimeoutCts;
+    private CancellationTokenSource? _previewCts;
 
     private readonly float[] _levels = new float[BarCount];
     private double _waveformDuration;
     private double _waveformEnergy;
+    private double _speechDuration;
+    private bool _sessionLivePreview;
+    private string _previewText = "";
 
     private readonly Queue<byte[]> _bgPendingWavs = new();
     private readonly List<string> _bgTranscripts = [];
@@ -160,6 +171,8 @@ internal sealed class DictationCoordinator : IDisposable
         _dismissTimer.Stop();
         _progressTimer.Stop();
         Cancel();
+        _previewCts?.Dispose();
+        _previewCts = null;
         _micTimeoutCts?.Dispose();
         _micTimeoutCts = null;
         _sessionCts?.Dispose();
@@ -185,13 +198,19 @@ internal sealed class DictationCoordinator : IDisposable
         _micTimeoutCts?.Cancel();
         _micTimeoutCts?.Dispose();
         _micTimeoutCts = new CancellationTokenSource();
+        _previewCts?.Cancel();
+        _previewCts?.Dispose();
+        _previewCts = null;
 
         ResetBackgroundSegments();
         _sessionServer = _prefs.EffectiveServerUrl;
         _sessionToken = _prefs.EffectiveToken;
+        _sessionLivePreview = _prefs.LivePreview;
         Array.Clear(_levels);
         _waveformDuration = 0;
         _waveformEnergy = 0;
+        _speechDuration = 0;
+        _previewText = "";
         _micReady = false;
         _handsFree = false;
         _phase = Phase.Recording;
@@ -216,7 +235,7 @@ internal sealed class DictationCoordinator : IDisposable
             catch (ObjectDisposedException) { }
         });
 
-        _recorder.Start(_prefs.MicrophoneId, gen, enableVad: true);
+        _recorder.Start(_prefs.MicrophoneId, gen, enableVad: !_sessionLivePreview);
     }
 
     private void OnAudioLevel(double meanSquare, double duration, int take)
@@ -226,6 +245,15 @@ internal sealed class DictationCoordinator : IDisposable
         {
             _micReady = true;
             _micTimeoutCts?.Cancel();
+            if (_sessionLivePreview)
+            {
+                _previewCts = new CancellationTokenSource();
+                _ = RunPreviewLoopAsync(take, _sessionServer, _sessionToken, _previewCts.Token);
+            }
+        }
+        if (meanSquare >= SpeechMeanSquareThreshold)
+        {
+            _speechDuration += duration;
         }
         double remaining = duration;
         double needed = WaveformIntervalSeconds - _waveformDuration;
@@ -244,6 +272,59 @@ internal sealed class DictationCoordinator : IDisposable
         _waveformDuration += remaining;
         _waveformEnergy += meanSquare * remaining;
         PushRecordingHud();
+    }
+
+    private async Task RunPreviewLoopAsync(int gen, string server, string token, CancellationToken ct)
+    {
+        double sent = 0.0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                // Check for the first syllable promptly; retain normal cadence after the first upload.
+                int delayMs = sent == 0.0 ? PreviewFirstDelayMs : PreviewIntervalMs;
+                await Task.Delay(delayMs, ct);
+                if (ct.IsCancellationRequested || gen != _generation || _phase != Phase.Recording) return;
+                if (_speechDuration < SpeechNeededSeconds) continue;
+
+                var snap = _recorder.Snapshot(PreviewWindowSeconds);
+                if (snap == null) continue;
+                var (wav, totalSec) = snap.Value;
+                if (totalSec < PreviewMinTotalSeconds || totalSec - sent < PreviewMinDeltaSeconds) continue;
+
+                // Past the preview window only the tail is available, and replacing with it would drop earlier text;
+                // keep the existing preview and finalize on release.
+                if (totalSec > PreviewWindowSeconds) return;
+
+                sent = totalSec;
+                string raw;
+                try
+                {
+                    raw = await _transcriber.TranscribeAsync(
+                        wav, server, token, model: "preview", timeout: TimeSpan.FromSeconds(5), ct: ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch
+                {
+                    // Preview errors (such as HTTP 400 when no preview model is loaded) never affect finalization.
+                    return;
+                }
+
+                if (ct.IsCancellationRequested || gen != _generation || _phase != Phase.Recording) return;
+                string trimmed = raw.Trim();
+                if (DictationHelpers.IsNoiseHallucination(trimmed)) continue;
+                if (!string.Equals(trimmed, _previewText, StringComparison.Ordinal))
+                {
+                    _previewText = trimmed;
+                    PushRecordingHud();
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
 
     private void OnSpeechSegment(byte[] wav, int take)
@@ -307,6 +388,8 @@ internal sealed class DictationCoordinator : IDisposable
     {
         int gen = _generation;
         _micTimeoutCts?.Cancel();
+        _previewCts?.Cancel();
+        _previewText = "";
         StopCaptureResult capture = _recorder.Stop();
         if (capture.TotalSeconds < 0.3)
         {
@@ -527,7 +610,8 @@ internal sealed class DictationCoordinator : IDisposable
             HudStateKind.Recording,
             HandsFree: _handsFree,
             MicReady: _micReady,
-            Levels: (float[])_levels.Clone()));
+            Levels: (float[])_levels.Clone(),
+            PreviewText: _previewText.Length > 0 ? _previewText : null));
     }
 
     private void PushProgressHud()
@@ -544,6 +628,8 @@ internal sealed class DictationCoordinator : IDisposable
     {
         _generation++;
         _micTimeoutCts?.Cancel();
+        _previewCts?.Cancel();
+        _previewText = "";
         _sessionCts?.Cancel();
         _progressTimer.Stop();
         ResetBackgroundSegments();

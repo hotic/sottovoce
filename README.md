@@ -268,7 +268,8 @@ The first build also compiles MLX, which takes about 5 minutes. A build from sou
 A native Windows 10 2004+ / Windows 11 (x64) system tray app written in **.NET 10 + WinUI 3** (unpackaged, self-contained, zero WPF/WinForms dependency) with a Win32 Layered Window + GDI+ floating capsule HUD.
 
 - **Global hotkey & hands-free.** Hold to talk or tap to toggle (Esc cancels). Defaults to Right Ctrl to avoid AltGr conflicts; Right Alt, Right Shift, Ctrl+Win, and F13 are also available.
-- **WASAPI capture & background chunking.** Dedicated capture thread with VAD chunking for long dictation and clipboard + `SendInput` text insertion.
+- **Live preview & background chunking.** Enable **Live preview** under Settings › Dictation to stream rolling SenseVoice drafts directly inside the floating HUD capsule while speaking (works in every Windows app without interfering with IMEs); when off, background VAD chunking transcribes completed phrases while you keep speaking.
+- **WASAPI capture & pasting.** Dedicated capture thread with clipboard + `SendInput` text insertion and automatic clipboard restoration when keeping results on the clipboard is disabled.
 - **Smart Summary & hotwords.** Local OpenAI-compatible gateway (with fast LAN fallback), remote `/v1/polish` delegation, and built-in hotwords editor.
 - **Remote or built-in local server.** Connect instantly to a remote Mac/Linux/PC server with zero local downloads, or run the bundled pure-Rust Candle CPU `sottovoce-server.exe` locally (downloading models on demand and adopting any standalone or CUDA server already listening on the port).
 

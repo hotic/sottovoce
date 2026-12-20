@@ -268,7 +268,8 @@ app/build.sh --install   # 再复制到 /Applications 并重启 app
 原生 Windows 10 2004+ / Windows 11（x64）托盘听写客户端，采用 **.NET 10 + WinUI 3**（非打包自包含，零 WPF / WinForms 依赖）与 Win32 分层窗口 GDI+ 胶囊浮窗。
 
 - **全局热键与免提模式。** 支持按住说话和轻按切换免提（Esc 取消）；缺省右 Ctrl 以避开 AltGr 冲突，另支持右 Alt、右 Shift、Ctrl+Win 与 F13。
-- **WASAPI 录音与后台分片。** 独立采集线程 + VAD 后台分片转写，结合剪贴板与 `SendInput` 粘贴上屏。
+- **实时预览与后台分片。** 在「设置 › 听写」开启「实时预览」后，说话时用快速 SenseVoice 模型在悬浮胶囊 HUD 中实时出字（所有应用通用、不干扰输入法）；关闭时则启用后台 VAD 分片提前转写长句。
+- **WASAPI 录音与上屏。** 独立采集线程，配合剪贴板与 `SendInput` 自动粘贴，并在关闭「识别结果留在剪贴板」时自动恢复原剪贴板内容。
 - **智能润色与热词。** 支持直连 OpenAI 兼容网关（含局域网快速网关回退）、委托远程 `/v1/polish` 以及内置热词编辑器。
 - **远程或本地内置服务。** 远程模式零下载直连局域网 / Tailscale 上的 Mac / Linux / PC 服务端；本地模式运行内置纯 Rust Candle CPU 版 `sottovoce-server.exe`，按需下载模型，也会自动复用端口上已启动的独立或 CUDA 服务端。
 
