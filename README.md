@@ -221,7 +221,7 @@ curl http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-For `/v1/polish`, send `{"text": "...", "duration": 6.5, "force": false}`. The server reloads `polish.json` automatically by modification time (written automatically when Local Smart Summary is configured in a desktop app), supports an optional fast LAN gateway with `/models` loaded-state probing and transparent fallback to the main gateway within a 2-second budget, and returns `{"text": "...", "polished": true, "via": "fast"|"main"|"skipped", "elapsed_ms": ...}`.
+For `/v1/polish`, send `{"text": "...", "duration": 6.5, "force": false}`. The server reloads `polish.json` automatically by modification time (written automatically when Local Smart Summary is configured in a desktop app), supports an optional fast LAN gateway with `/models` loaded-state probing and transparent fallback to the main gateway within a length-scaled budget (2 seconds for short takes, scaling up to 10 seconds for long dictations), and returns `{"text": "...", "polished": true, "via": "fast"|"main"|"skipped", "elapsed_ms": ...}`.
 
 Errors use FastAPI's shape, `{"detail": "..."}`. Undecodable audio returns 400.
 

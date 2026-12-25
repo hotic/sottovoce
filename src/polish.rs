@@ -27,9 +27,30 @@ Output only the cleaned text, with no preamble, quotes, or tags.";
 
 const FAST_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 // The probe and parameter retries count against these budgets, as in TextPolisher.swift.
-const FAST_BUDGET: Duration = Duration::from_millis(650);
-const POLISH_BUDGET: Duration = Duration::from_secs(2);
+// Budgets scale with UTF-8 byte length (roughly token-proportional for both Latin and CJK text)
+// so long dictations are not cut off mid-generation while short takes still fail fast.
+const FAST_BUDGET_BASE_MS: u64 = 650;
+const FAST_BUDGET_MAX_MS: u64 = 2_500;
+const FAST_BUDGET_MS_PER_BYTE: u64 = 2;
+const POLISH_BUDGET_BASE_MS: u64 = 2_000;
+const POLISH_BUDGET_MAX_MS: u64 = 10_000;
+const POLISH_BUDGET_MS_PER_BYTE: u64 = 5;
+const BUDGET_SCALE_THRESHOLD_BYTES: usize = 200;
 const FAST_UNREACHABLE_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn scaled_budget(utf8_bytes: usize, base_ms: u64, max_ms: u64, ms_per_byte: u64) -> Duration {
+    let extra = u64::try_from(utf8_bytes.saturating_sub(BUDGET_SCALE_THRESHOLD_BYTES)).unwrap_or(u64::MAX);
+    let ms = base_ms.saturating_add(extra.saturating_mul(ms_per_byte)).min(max_ms);
+    Duration::from_millis(ms)
+}
+
+fn polish_budget(text: &str) -> Duration {
+    scaled_budget(text.trim().len(), POLISH_BUDGET_BASE_MS, POLISH_BUDGET_MAX_MS, POLISH_BUDGET_MS_PER_BYTE)
+}
+
+fn fast_budget(text: &str) -> Duration {
+    scaled_budget(text.trim().len(), FAST_BUDGET_BASE_MS, FAST_BUDGET_MAX_MS, FAST_BUDGET_MS_PER_BYTE)
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -300,7 +321,7 @@ impl PolishService {
         }
 
         let started = Instant::now();
-        let deadline = started + POLISH_BUDGET;
+        let deadline = started + polish_budget(trimmed);
         if let Some(fast_cfg) = fast.as_ref() {
             if let Some(url) = endpoint_url(&fast_cfg.base_url) {
                 let key = host_port_key(&url);
@@ -310,7 +331,7 @@ impl PolishService {
                         FastProbeResult::NotLoaded => self.clear_fast_unreachable(&key),
                         FastProbeResult::Ready => {
                             self.clear_fast_unreachable(&key);
-                            let fast_deadline = if main.is_some() { started + FAST_BUDGET } else { deadline };
+                            let fast_deadline = if main.is_some() { started + fast_budget(trimmed) } else { deadline };
                             match self.polish_single(trimmed, fast_cfg, fast_deadline).await {
                                 Ok(out) => {
                                     let ms = started.elapsed().as_millis() as u64;
@@ -657,4 +678,32 @@ fn extract_error_message(bytes: &[u8]) -> Option<String> {
     }
     let raw = String::from_utf8_lossy(bytes).trim().to_string();
     if raw.is_empty() { None } else { Some(raw.chars().take(160).collect()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgets_scale_with_utf8_length_and_cap() {
+        // Short takes keep the original 2 s / 650 ms ceilings so broken gateways fail fast.
+        assert_eq!(polish_budget("hello world"), Duration::from_millis(2_000));
+        assert_eq!(fast_budget("hello world"), Duration::from_millis(650));
+        assert_eq!(polish_budget(&"a".repeat(200)), Duration::from_millis(2_000));
+
+        // Leading/trailing whitespace does not inflate the budget.
+        assert_eq!(polish_budget(&format!("   {}   ", "a".repeat(200))), Duration::from_millis(2_000));
+
+        // ~50 s English (~900 B) and ~50 s Chinese (~300 CJK chars = 900 B) get the same scaled budget.
+        let long_en = "a".repeat(900);
+        let long_zh = "你".repeat(300);
+        assert_eq!(polish_budget(&long_en), Duration::from_millis(5_500));
+        assert_eq!(polish_budget(&long_zh), Duration::from_millis(5_500));
+        assert_eq!(fast_budget(&long_en), Duration::from_millis(2_050));
+
+        // Very long transcripts cap cleanly without overflow.
+        let huge = "a".repeat(10_000);
+        assert_eq!(polish_budget(&huge), Duration::from_millis(10_000));
+        assert_eq!(fast_budget(&huge), Duration::from_millis(2_500));
+    }
 }

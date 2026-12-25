@@ -221,7 +221,7 @@ curl http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-`/v1/polish` 接收 `{"text": "...", "duration": 6.5, "force": false}`。服务端按修改时间自动热加载 `polish.json`（桌面端在本机模式配置智能润色时会自动同步写入），支持低延迟局域网快速网关与 `/models` 已加载检测，2 秒预算内自动回退主网关，返回 `{"text": "...", "polished": true, "via": "fast"|"main"|"skipped", "elapsed_ms": ...}`。
+`/v1/polish` 接收 `{"text": "...", "duration": 6.5, "force": false}`。服务端按修改时间自动热加载 `polish.json`（桌面端在本机模式配置智能润色时会自动同步写入），支持低延迟局域网快速网关与 `/models` 已加载检测，在按文本长度自适应的超时预算内（短句 2 秒，长口述最高 10 秒）自动回退主网关，返回 `{"text": "...", "polished": true, "via": "fast"|"main"|"skipped", "elapsed_ms": ...}`。
 
 错误响应沿用 FastAPI 的格式 `{"detail": "..."}`，解不出来的音频返回 400。
 
