@@ -151,4 +151,23 @@ public sealed class CoreTests
 
         Assert.Equal("Cleaned text.", TextPolisher.CleanOutput("<think>hmm</think>\n<transcript>Cleaned text.</transcript>"));
     }
+
+    [Fact]
+    public void PolishBudgetScalesWithUtf8LengthAndCaps()
+    {
+        Assert.Equal(TimeSpan.FromMilliseconds(2000), TextPolisher.ComputePolishBudget("hello world"));
+        Assert.Equal(TimeSpan.FromMilliseconds(650), TextPolisher.ComputeFastBudget("hello world"));
+        Assert.Equal(TimeSpan.FromMilliseconds(2000), TextPolisher.ComputePolishBudget(new string('a', 200)));
+        Assert.Equal(TimeSpan.FromMilliseconds(2000), TextPolisher.ComputePolishBudget("   " + new string('a', 200) + "   "));
+
+        string longEn = new('a', 900);
+        string longZh = new('你', 300);
+        Assert.Equal(TimeSpan.FromMilliseconds(5500), TextPolisher.ComputePolishBudget(longEn));
+        Assert.Equal(TimeSpan.FromMilliseconds(5500), TextPolisher.ComputePolishBudget(longZh));
+        Assert.Equal(TimeSpan.FromMilliseconds(2050), TextPolisher.ComputeFastBudget(longEn));
+
+        string huge = new('a', 10000);
+        Assert.Equal(TimeSpan.FromMilliseconds(10000), TextPolisher.ComputePolishBudget(huge));
+        Assert.Equal(TimeSpan.FromMilliseconds(2500), TextPolisher.ComputeFastBudget(huge));
+    }
 }

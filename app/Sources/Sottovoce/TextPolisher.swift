@@ -131,9 +131,34 @@ enum TextPolisher {
         }
     }
 
-    // One budget per dictation, including the LAN probe and any parameter retries. Keep in sync with polish.rs.
-    private static let polishBudget: Duration = .seconds(2)
-    private static let fastBudget: Duration = .milliseconds(650)
+    // One budget per dictation, including the LAN probe and any parameter retries. Scales with UTF-8 byte
+    // length (roughly token-proportional for both Latin and CJK text) so long dictations are not cut off
+    // mid-generation while short takes still fail fast. Keep in sync with polish.rs and TextPolisher.cs.
+    private static let polishBudgetBaseMs = 2_000
+    private static let polishBudgetMaxMs = 10_000
+    private static let polishBudgetMsPerByte = 5
+    private static let fastBudgetBaseMs = 650
+    private static let fastBudgetMaxMs = 2_500
+    private static let fastBudgetMsPerByte = 2
+    private static let budgetScaleThresholdBytes = 200
+    private static let remoteBudgetSlack: Duration = .seconds(1)
+
+    static func polishBudget(for text: String) -> Duration {
+        scaledBudget(utf8Bytes: text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count,
+                     baseMs: polishBudgetBaseMs, maxMs: polishBudgetMaxMs, msPerByte: polishBudgetMsPerByte)
+    }
+
+    static func fastBudget(for text: String) -> Duration {
+        scaledBudget(utf8Bytes: text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count,
+                     baseMs: fastBudgetBaseMs, maxMs: fastBudgetMaxMs, msPerByte: fastBudgetMsPerByte)
+    }
+
+    private static func scaledBudget(utf8Bytes: Int, baseMs: Int, maxMs: Int, msPerByte: Int) -> Duration {
+        let extraBytes = max(0, utf8Bytes - budgetScaleThresholdBytes)
+        let maxExtraBytes = (maxMs - baseMs + msPerByte - 1) / msPerByte
+        let ms = min(maxMs, baseMs + min(extraBytes, maxExtraBytes) * msPerByte)
+        return .milliseconds(ms)
+    }
 
     /// URLRequest's idle timeout resets when bytes arrive. Cancel the whole operation at a fixed deadline instead.
     private static func before<T: Sendable>(_ deadline: ContinuousClock.Instant,
@@ -159,11 +184,11 @@ enum TextPolisher {
                                    fallback: Config = Pref.smartSummaryConfig,
                                    requireLoaded: Bool = Pref.smartSummaryFastOnlyWhenLoaded) async throws -> String {
         let start = ContinuousClock.now
-        let deadline = start + polishBudget
+        let deadline = start + polishBudget(for: text)
         if let primary, primary.isConfigured, let url = endpointURL(from: primary.baseURL) {
             let key = hostPortKey(url)
             if !(await fastGate.isTemporarilySkipped(key: key)) {
-                let fastDeadline = fallback.isConfigured ? start + fastBudget : deadline
+                let fastDeadline = fallback.isConfigured ? start + fastBudget(for: text) : deadline
                 do {
                     return try await before(fastDeadline) {
                         let probe = await probeFastGateway(config: primary, requireLoaded: requireLoaded)
@@ -477,7 +502,7 @@ enum TextPolisher {
     static func polishRemote(_ text: String, duration: Double? = nil, force: Bool = false,
                              server: String, token: String,
                              timeout: TimeInterval = 18) async throws -> RemotePolishOutput {
-        let deadline = ContinuousClock.now + (force ? .seconds(timeout) : polishBudget)
+        let deadline = ContinuousClock.now + (force ? .seconds(timeout) : polishBudget(for: text) + remoteBudgetSlack)
         let base = normalizeServerBase(server)
         guard let url = URL(string: base + "/v1/polish") else {
             throw PolishError(message: String(localized: "Invalid server address"))

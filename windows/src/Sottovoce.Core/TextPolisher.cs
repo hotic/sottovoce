@@ -42,9 +42,33 @@ public sealed partial class TextPolisher : IDisposable
         "Output only the cleaned text, with no preamble, quotes, or tags.";
 
     private static readonly TimeSpan FastProbeTimeout = TimeSpan.FromMilliseconds(450);
-    private static readonly TimeSpan FastBudget = TimeSpan.FromMilliseconds(650);
-    private static readonly TimeSpan PolishBudget = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan FastCooldown = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RemoteBudgetSlack = TimeSpan.FromSeconds(1);
+
+    // Budgets scale with UTF-8 byte length (roughly token-proportional for both Latin and CJK text)
+    // so long dictations are not cut off mid-generation while short takes still fail fast.
+    // Keep in sync with polish.rs and TextPolisher.swift.
+    private const int FastBudgetBaseMs = 650;
+    private const int FastBudgetMaxMs = 2_500;
+    private const int FastBudgetMsPerByte = 2;
+    private const int PolishBudgetBaseMs = 2_000;
+    private const int PolishBudgetMaxMs = 10_000;
+    private const int PolishBudgetMsPerByte = 5;
+    private const int BudgetScaleThresholdBytes = 200;
+
+    public static TimeSpan ComputePolishBudget(string text) =>
+        ScaledBudget(Encoding.UTF8.GetByteCount(text.Trim()), PolishBudgetBaseMs, PolishBudgetMaxMs, PolishBudgetMsPerByte);
+
+    public static TimeSpan ComputeFastBudget(string text) =>
+        ScaledBudget(Encoding.UTF8.GetByteCount(text.Trim()), FastBudgetBaseMs, FastBudgetMaxMs, FastBudgetMsPerByte);
+
+    private static TimeSpan ScaledBudget(int utf8Bytes, int baseMs, int maxMs, int msPerByte)
+    {
+        int extraBytes = Math.Max(0, utf8Bytes - BudgetScaleThresholdBytes);
+        int maxExtraBytes = (maxMs - baseMs + msPerByte - 1) / msPerByte;
+        int ms = Math.Min(maxMs, baseMs + Math.Min(extraBytes, maxExtraBytes) * msPerByte);
+        return TimeSpan.FromMilliseconds(ms);
+    }
 
     private readonly HttpClient _direct = new(new SocketsHttpHandler { UseProxy = false });
     private readonly HttpClient _default = new();
@@ -79,6 +103,8 @@ public sealed partial class TextPolisher : IDisposable
             return "";
         }
 
+        TimeSpan polishBudget = ComputePolishBudget(trimmed);
+        TimeSpan fastBudget = ComputeFastBudget(trimmed);
         var sw = Stopwatch.StartNew();
         if (fast is { IsConfigured: true } && TryBuildChatEndpoint(fast.BaseUrl, out Uri? fastUri))
         {
@@ -96,7 +122,7 @@ public sealed partial class TextPolisher : IDisposable
                     _fastCooldownUntil.TryRemove(hostKey, out _);
                     if (probe == FastProbe.Ready)
                     {
-                        TimeSpan budget = main.IsConfigured ? FastBudget : PolishBudget;
+                        TimeSpan budget = main.IsConfigured ? fastBudget : polishBudget;
                         try
                         {
                             return await PolishSingleAsync(trimmed, fast, budget, ct).ConfigureAwait(false);
@@ -112,7 +138,7 @@ public sealed partial class TextPolisher : IDisposable
 
         if (main.IsConfigured)
         {
-            TimeSpan remaining = PolishBudget - sw.Elapsed;
+            TimeSpan remaining = polishBudget - sw.Elapsed;
             if (remaining < TimeSpan.FromMilliseconds(350))
             {
                 remaining = TimeSpan.FromMilliseconds(350);
@@ -179,7 +205,10 @@ public sealed partial class TextPolisher : IDisposable
         ApplyBearer(req, token);
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linked.CancelAfter(TimeSpan.FromSeconds(5));
+        TimeSpan remoteTimeout = force
+            ? TimeSpan.FromSeconds(18)
+            : ComputePolishBudget(text) + RemoteBudgetSlack;
+        linked.CancelAfter(remoteTimeout);
         using var resp = await ClientFor(uri!).SendAsync(req, linked.Token).ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
         {
