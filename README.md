@@ -164,6 +164,9 @@ Every flag also has an environment variable, which is handier in a LaunchAgent, 
 | `--polish-config` | `SOTTOVOCE_POLISH_CONFIG` | `~/.config/sottovoce/polish.json` (`%APPDATA%\Sottovoce\polish.json` on Windows); empty disables it |
 | `--ffmpeg` | `SOTTOVOCE_FFMPEG` | `/opt/homebrew/bin/ffmpeg` (Apple Silicon if present), else `ffmpeg` / `ffmpeg.exe` |
 | | `SOTTOVOCE_TOKEN` | unset; the bearer token required from non-loopback clients |
+| | `SOTTOVOCE_UPSTREAM_SOCKET` | unset; on Unix, a private socket forwarded to another Sottovoce server's loopback port |
+
+With `SOTTOVOCE_UPSTREAM_SOCKET` set, `serve` relays recognition and preview requests without loading local models. Authentication, hotwords, replacements and polishing stay local. The socket must be private because the upstream treats loopback as trusted. An unreachable upstream returns HTTP 502. A relay-only binary can be built with `cargo build --release --no-default-features` on Unix.
 
 Apple Silicon MLX memory use, measured with Activity Monitor rather than `ps`, since MLX keeps weights in GPU buffers:
 

@@ -164,6 +164,9 @@ cargo build --release --features candle-cuda      # 可选 NVIDIA CUDA（需安�
 | `--polish-config` | `SOTTOVOCE_POLISH_CONFIG` | `~/.config/sottovoce/polish.json`（Windows 为 `%APPDATA%\Sottovoce\polish.json`），传空字符串不用 |
 | `--ffmpeg` | `SOTTOVOCE_FFMPEG` | Apple Silicon 优先 `/opt/homebrew/bin/ffmpeg`，其余平台回退 `ffmpeg` / `ffmpeg.exe` |
 | | `SOTTOVOCE_TOKEN` | 不设；非本机客户端需要带的 Bearer 令牌 |
+| | `SOTTOVOCE_UPSTREAM_SOCKET` | 不设。Unix 上可指定转发到另一台 Sottovoce 服务器回环端口的私有套接字 |
+
+设置 `SOTTOVOCE_UPSTREAM_SOCKET` 后，`serve` 将识别和预览请求转发到上游，不加载本机模型。鉴权、热词、替换规则和文字整理保留在本机。上游信任回环连接，因此套接字必须仅限当前用户访问。上游不可达时返回 HTTP 502。Unix 上可用 `cargo build --release --no-default-features` 构建仅支持转发的版本。
 
 Apple Silicon MLX 内存占用（按活动监视器口径；MLX 权重在 GPU 缓冲里，`ps` RSS 会严重偏小）：
 

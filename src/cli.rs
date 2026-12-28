@@ -18,7 +18,7 @@ use reqwest::header::AUTHORIZATION;
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::engine::{Engine, EngineConfig};
+use crate::engine::EngineConfig;
 use crate::hotwords::HotwordsFile;
 use crate::instance::{
     cleanup_stale_meta, default_log_path, is_process_alive, lock_path, read_meta,
@@ -31,7 +31,7 @@ use crate::model_store::{
 };
 use crate::paths;
 use crate::polish::PolishService;
-use crate::server::{router, AppState};
+use crate::server::{router, AppState, Recognition};
 use crate::service::{self, ServiceSpec};
 
 #[derive(Parser, Debug)]
@@ -405,7 +405,7 @@ fn run_serve(args: ServeArgs) -> Result<()> {
     let language = args.language.filter(|l| !l.trim().is_empty());
     let quant = args.quant.filter(|q| !q.trim().is_empty());
 
-    let engine = Engine::start(EngineConfig {
+    let recognition = Recognition::start(EngineConfig {
         model_id,
         preview_id,
         default_language: language,
@@ -420,7 +420,7 @@ fn run_serve(args: ServeArgs) -> Result<()> {
     let hotwords = HotwordsFile::new(paths::resolve_optional_path(&args.hotwords));
     let polish = PolishService::new(paths::resolve_optional_path(&args.polish_config));
     let state = Arc::new(AppState {
-        engine,
+        recognition,
         token,
         hotwords,
         polish,

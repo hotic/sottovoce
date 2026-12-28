@@ -8,13 +8,14 @@
 //! before invoking the model so slow/stale previews never block final dictations.
 
 use std::sync::mpsc;
+#[cfg(any(feature = "mlx", feature = "candle"))]
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use tokio::sync::oneshot;
 
-use crate::audio::SAMPLE_RATE;
-use crate::text_common::{build_system_prompt, map_language_name};
+#[cfg(any(feature = "mlx", feature = "candle"))]
+use crate::{audio::SAMPLE_RATE, text_common::{build_system_prompt, map_language_name}};
 
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 use crate::nn::{resolve_model_dir, Quant as MlxQuant};
@@ -32,23 +33,24 @@ use crate::candle_backend::{resolve_device, CandleQuant, DeviceChoice};
 #[cfg(all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
 use crate::model_store::resolve_model_dir;
 
-#[cfg(not(any(
-    all(feature = "mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "candle", not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))
-)))]
-compile_error!("Enable either the `mlx` backend (macOS Apple Silicon) or `candle` backend (Linux/Windows/x86_64).");
+#[cfg(all(not(unix), not(feature = "candle")))]
+compile_error!("Enable the `candle` backend on Windows.");
 
 /// Upper bound on MLX's buffer cache (freed GPU buffers kept for reuse).
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 const CACHE_LIMIT: usize = 1 << 30;
 
 /// Maximum queued requests waiting on the single-threaded inference worker.
+#[cfg(any(feature = "mlx", feature = "candle"))]
 const QUEUE_CAPACITY: usize = 32;
 
+#[derive(serde::Deserialize)]
 pub struct Output {
     pub text: String,
     pub language: Option<String>,
+    #[serde(rename = "duration")]
     pub audio_s: f64,
+    #[serde(rename = "elapsed")]
     pub elapsed_s: f64,
 }
 
@@ -80,6 +82,7 @@ pub struct Engine {
     tx: mpsc::SyncSender<Job>,
 }
 
+#[cfg(any(feature = "mlx", feature = "candle"))]
 struct ReadyInfo {
     has_preview: bool,
     backend: &'static str,
@@ -101,7 +104,14 @@ struct Worker {
 }
 
 impl Engine {
+    /// A relay-only build must never fall back to local inference.
+    #[cfg(not(any(feature = "mlx", feature = "candle")))]
+    pub fn start(_cfg: EngineConfig) -> Result<Self> {
+        bail!("this build has no local inference backend; set SOTTOVOCE_UPSTREAM_SOCKET")
+    }
+
     /// Start the inference thread and load the models on it; returns once loading succeeds (or fails).
+    #[cfg(any(feature = "mlx", feature = "candle"))]
     pub fn start(cfg: EngineConfig) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<ReadyInfo>>();
@@ -154,6 +164,7 @@ impl Engine {
     }
 }
 
+#[cfg(any(feature = "mlx", feature = "candle"))]
 impl Worker {
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     fn load(cfg: &EngineConfig) -> Result<(Self, ReadyInfo)> {

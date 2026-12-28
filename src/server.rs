@@ -24,8 +24,40 @@ use crate::engine::{self, Engine, Output};
 use crate::hotwords::{split, HotwordsFile};
 use crate::polish::{PolishError, PolishRequest, PolishService};
 
+pub enum Recognition {
+    Local(Engine),
+    /// A private SSH forward to another Sottovoce server. No model is loaded here.
+    #[cfg(unix)]
+    Relay { client: reqwest::Client, model_id: String, language: Option<String> },
+}
+
+impl Recognition {
+    pub fn start(config: engine::EngineConfig) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        if let Some(socket) = std::env::var_os("SOTTOVOCE_UPSTREAM_SOCKET").filter(|s| !s.is_empty()) {
+            let client = reqwest::Client::builder()
+                .unix_socket(PathBuf::from(socket))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?;
+            log::info!("relaying recognition over a Unix socket; no local models loaded");
+            return Ok(Self::Relay { client, model_id: config.model_id, language: config.default_language });
+        }
+        Ok(Self::Local(Engine::start(config)?))
+    }
+
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Local(engine) => &engine.model_id,
+            #[cfg(unix)]
+            Self::Relay { model_id, .. } => model_id,
+        }
+    }
+}
+
 pub struct AppState {
-    pub engine: Engine,
+    pub recognition: Recognition,
     pub token: Option<String>,
     pub hotwords: HotwordsFile,
     pub polish: PolishService,
@@ -89,25 +121,54 @@ async fn auth(State(st): State<Shared>, ConnectInfo(addr): ConnectInfo<SocketAdd
     next.run(req).await
 }
 
-async fn health(State(st): State<Shared>) -> Json<Value> {
-    // Listening starts only after the models load, so any response means the server is ready.
-    // `ok` and `model` keep v0.2.0 compatibility; `backend`, `device`, and `instance_id` are additive.
-    Json(json!({
-        "ok": true,
-        "model": st.engine.model_id,
-        "backend": st.engine.backend,
-        "device": st.engine.device,
-        "instance_id": st.instance_id,
-    }))
+#[cfg(unix)]
+async fn upstream<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, ApiError> {
+    let unavailable = |err: reqwest::Error| {
+        log::warn!("recognition upstream: {err}");
+        ApiError(StatusCode::BAD_GATEWAY, "recognition server unavailable".into())
+    };
+    let response = request.send().await.map_err(unavailable)?;
+    let status = response.status();
+    if !status.is_success() {
+        let error: Value = response.json().await.map_err(unavailable)?;
+        return Err(ApiError(status, error["detail"].as_str().unwrap_or("recognition failed").into()));
+    }
+    response.json().await.map_err(unavailable)
 }
 
-async fn models(State(st): State<Shared>) -> Json<Value> {
-    let mut ids = vec![st.engine.model_id.clone()];
-    if st.engine.has_preview {
+async fn health(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let mut info = match &st.recognition {
+        Recognition::Local(engine) => json!({
+            "ok": true, "model": engine.model_id, "backend": engine.backend, "device": engine.device,
+        }),
+        #[cfg(unix)]
+        Recognition::Relay { client, .. } => {
+            let mut info: serde_json::Map<String, Value> = upstream(client.get("http://localhost/health")
+                .timeout(std::time::Duration::from_secs(2))).await?;
+            info.insert("relay".into(), Value::Bool(true));
+            Value::Object(info)
+        }
+    };
+    // CLI process management must identify this listener, not the remote worker.
+    info["instance_id"] = json!(st.instance_id);
+    Ok(Json(info))
+}
+
+async fn models(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let engine = match &st.recognition {
+        Recognition::Local(engine) => engine,
+        #[cfg(unix)]
+        Recognition::Relay { client, .. } => {
+            return upstream(client.get("http://localhost/v1/models")
+                .timeout(std::time::Duration::from_secs(2))).await.map(Json);
+        }
+    };
+    let mut ids = vec![engine.model_id.clone()];
+    if engine.has_preview {
         ids.push("preview".into());
     }
     let data: Vec<Value> = ids.iter().map(|i| json!({"id": i, "object": "model", "owned_by": "sottovoce"})).collect();
-    Json(json!({ "object": "list", "data": data }))
+    Ok(Json(json!({ "object": "list", "data": data })))
 }
 
 async fn polish_status(State(st): State<Shared>) -> Json<Value> {
@@ -154,7 +215,7 @@ async fn transcriptions(State(st): State<Shared>, mut form: Multipart) -> Result
     // Reject outright when no preview model is loaded: falling back to the main model would let the client's
     // preview polling (every 0.3 s) clog the inference queue. The dictation app stops previewing on error;
     // the final transcript is unaffected
-    if preview && !st.engine.has_preview {
+    if preview && matches!(&st.recognition, Recognition::Local(engine) if !engine.has_preview) {
         return Err(bad_request("preview model is not loaded"));
     }
     let hotwords = hotwords.as_deref().map(split).unwrap_or_default();
@@ -182,7 +243,7 @@ async fn chat(State(st): State<Shared>, Json(body): Json<Value>) -> Result<Respo
 
     let id = format!("chatcmpl-{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
     let created = chrono::Utc::now().timestamp();
-    let model = body.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&st.engine.model_id).to_string();
+    let model = body.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or_else(|| st.recognition.model_id()).to_string();
     if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
         // Streaming requests also get everything at once: one content chunk plus the final chunk
         let chunk = |delta: Value, finish: Value| {
@@ -212,14 +273,39 @@ async fn run(
     hotwords: Vec<String>,
     preview: bool,
 ) -> Result<Output, ApiError> {
-    let ffmpeg = st.ffmpeg.clone();
-    let pcm = tokio::task::spawn_blocking(move || decode(&data, &suffix, &ffmpeg))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|DecodeError(msg)| bad_request(msg))?;
-    // Global hotwords apply only to final transcripts; the preview model does not support hotwords
+    // Keep the local hotword file and replacement rules live even when inference is remote.
     let hotwords = if preview { hotwords } else { st.hotwords.merge(hotwords) };
-    let mut out = st.engine.transcribe(engine::Request { pcm, language, prompt, hotwords, preview }).await?;
+    let mut out = match &st.recognition {
+        Recognition::Local(engine) => {
+            let ffmpeg = st.ffmpeg.clone();
+            let pcm = tokio::task::spawn_blocking(move || decode(&data, &suffix, &ffmpeg))
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|DecodeError(msg)| bad_request(msg))?;
+            engine.transcribe(engine::Request { pcm, language, prompt, hotwords, preview }).await?
+        }
+        #[cfg(unix)]
+        Recognition::Relay { client, language: default_language, .. } => {
+            use reqwest::multipart::{Form, Part};
+            // Rebuild the request instead of forwarding incoming credentials or decoding twice.
+            let mut form = Form::new()
+                .text("response_format", "verbose_json")
+                .part("file", Part::bytes(data).file_name(format!("audio{suffix}")));
+            if preview {
+                form = form.text("model", "preview");
+            }
+            if let Some(lang) = language.filter(|s| !s.is_empty()).or_else(|| default_language.clone()) {
+                form = form.text("language", lang);
+            }
+            if let Some(prompt) = prompt {
+                form = form.text("prompt", prompt);
+            }
+            if !hotwords.is_empty() {
+                form = form.text("hotwords", hotwords.join("\n"));
+            }
+            upstream(client.post("http://localhost/v1/audio/transcriptions").multipart(form)).await?
+        }
+    };
     out.text = st.hotwords.fix(out.text);
     Ok(out)
 }
